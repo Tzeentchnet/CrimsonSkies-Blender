@@ -172,6 +172,8 @@ What is imported:
 
 ## Formats
 
+Byte-level documentation of every format the importer reads is in [docs/formats](docs/formats/README.md).
+
 The PC readers are ports of the CSVM project's C# readers. Its format documentation is in
 `CrimsonSkies-csvm/docs/formats`.
 
@@ -195,6 +197,8 @@ mesh count except `mp_CH1` (see Limitations). The layouts are written up in the 
 - **`.anm`**: tracks of `{frame, pos, scale, shear, quat xyzw}` keys addressed by node name.
 
 ## Limitations
+
+A fuller list, with the reasons and the code responsible, is in [docs/limitations.md](docs/limitations.md).
 
 - Xbox: the world section's **scatter props** (palm trees, rocks, crates) are listed in each
   level collection's `cs_scatter_props` property but are not placed; their compressed placement
