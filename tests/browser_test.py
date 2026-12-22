@@ -205,11 +205,23 @@ def test_xbox():
     bpy.ops.crimson_skies.browser_import()
     check(n == 1 and len(objs(lambda o: o.type == "MESH")) > 3, "a debris model picked by itself imports with damage OFF")
 
+    check(not p.bl_rna.properties["cinematics"].default, "cinematics are off by default")
+    for on in (False, True):
+        reset()
+        p.cinematics = on
+        tick({"SH_Seaplane"}, "xbox_package")
+        bpy.ops.crimson_skies.browser_import()
+        cams, cuts = objs(lambda o: o.type == "CAMERA"), bpy.context.scene.timeline_markers
+        check(bool(cams) == on and bool(cuts) == on and all(m.camera in cams for m in cuts),
+              f"cinematics {'ON' if on else 'OFF'}: {len(cams)} cameras, {len(cuts)} cuts")
+    p.cinematics = False
+
 
 def test_persist():
     p = fresh()
     p.platform, p.pc_path, p.xbox_path = "XBOX", PC, XBOX_ISO
     p.import_lods, p.damage_states, p.pc_livery = True, "HIDDEN", "hughes"
+    p.cinematics = True
     from crimson_skies_importer import prefs
     saved = prefs.load_settings()
     check(saved.get("damage_states") == "HIDDEN" and saved.get("pc_livery") == "hughes", f"settings.json: {saved}")
@@ -218,7 +230,8 @@ def test_persist():
     # factory reset: the add-on is disabled and its preferences dropped; enabling it again restores them
     addon_utils.disable(ADDON, default_set=True)
     p = fresh()
-    check(p.platform == "XBOX" and p.import_lods and p.damage_states == "HIDDEN" and p.pc_livery == "hughes",
+    check(p.platform == "XBOX" and p.import_lods and p.damage_states == "HIDDEN" and p.pc_livery == "hughes"
+          and p.cinematics,
           f"preferences restored after reset: {p.platform} lods={p.import_lods} dmg={p.damage_states}")
     check(len(browser_state().assets) == n, f"scan reloaded from cache ({len(browser_state().assets)} of {n})")
     # loading a file refills the list too
@@ -227,7 +240,7 @@ def test_persist():
     p.platform = "PC"
     check(len(browser_state().assets) != n, "switching game swaps the list")
     p.platform = "XBOX"
-    for k, v in (("import_lods", False), ("damage_states", "OFF"), ("pc_livery", "fortune")):
+    for k, v in (("import_lods", False), ("damage_states", "OFF"), ("pc_livery", "fortune"), ("cinematics", False)):
         setattr(p, k, v)
 
 

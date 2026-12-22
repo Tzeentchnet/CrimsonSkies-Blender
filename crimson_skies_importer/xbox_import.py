@@ -126,6 +126,7 @@ class XboxOptions:
         self.normal_maps = kw.get("normal_maps", True)
         self.vertex_colors = kw.get("vertex_colors", True)
         self.animations = kw.get("animations", True)
+        self.cinematics = kw.get("cinematics", False)  # a level's story scenes, on the timeline
         self.pack_images = kw.get("pack_images", True)
         self.image_dir = kw.get("image_dir", "")
         self.fps = kw.get("fps", 30)
@@ -548,40 +549,62 @@ def _build_skin(model, ctx, collection, root, label, in_damage=False):
 
 # ------------------------------------------------------------------------------- animation
 
+def _scene_frame(frame, opts: XboxOptions):
+    """The scene frame of an animation frame: the game's 15 frames a second at the scene's rate."""
+    return 1.0 + frame * (opts.fps / xbox_anim.FPS)
+
+
+def _one_hemisphere(quats):
+    """Signs flipped so that neighbours are less than half a turn apart: keys are interpolated."""
+    q = np.array(quats, dtype=np.float64)
+    if len(q) > 1:
+        flips = np.where(np.einsum("ij,ij->i", q[1:], q[:-1]) < 0.0, -1.0, 1.0)
+        q[1:] *= np.cumprod(flips)[:, None]
+    return q
+
+
+def _object_channels(t):
+    """A track's positions, quaternions (w, x, y, z) and scales in Blender's frame."""
+    q = t.quat.astype(np.float64)  # x, y, z, w in the D3D frame
+    return (t.pos.astype(np.float64) @ C3.T, np.stack([q[:, 3], -q[:, 0], -q[:, 2], -q[:, 1]], axis=1),
+            t.scale[:, [0, 2, 1]])
+
+
+def _bone_channels(t, arm):
+    """The same for the pose bone of the track's name, relative to its rest position."""
+    pos, quats, scale = _object_channels(t)
+    bone = arm.pose.bones[t.target].bone
+    rest_local = bone.matrix_local if bone.parent is None else bone.parent.matrix_local.inverted() @ bone.matrix_local
+    rest_inv = rest_local.inverted()
+    locs, rots, scs = [], [], []
+    for i in range(len(pos)):
+        l, r, s = (rest_inv @ Matrix.LocRotScale(Vector(pos[i]), Quaternion(quats[i]), Vector(scale[i]))).decompose()
+        locs.append(tuple(l))
+        rots.append(tuple(r))
+        scs.append(tuple(s))
+    return locs, _one_hemisphere(rots), scs
+
+
 def apply_animation(anim: xbox_anim.Animation, objs: dict, opts: XboxOptions, armature=None):
     """Keys every track whose target exists. Returns the number of tracks applied."""
     applied = 0
     for t in anim.tracks:
-        pos = (t.pos.astype(np.float64) @ C3.T)
-        scale = t.scale[:, [0, 2, 1]]
-        q = t.quat.astype(np.float64)  # x, y, z, w in the D3D frame
-        quats = np.stack([q[:, 3], -q[:, 0], -q[:, 2], -q[:, 1]], axis=1)
-        frames = 1.0 + t.frames
+        frames = _scene_frame(t.frames, opts)
         if armature is not None and t.target in armature.pose.bones:
-            _key_pose_bone(anim, t, armature, frames, pos, quats, scale)
+            _key_pose_bone(anim, t, armature, frames)
             applied += 1
             continue
         obj = objs.get(t.target)
         if obj is None:
             continue
-        bu.make_action(f"{anim.name}|{t.target}"[:60], obj, frames, pos, quats, scale)
+        bu.make_action(f"{anim.name}|{t.target}"[:60], obj, frames, *_object_channels(t))
         applied += 1
     return applied
 
 
-def _key_pose_bone(anim, t, arm, frames, pos, quats, scale):
+def _key_pose_bone(anim, t, arm, frames):
     pb = arm.pose.bones[t.target]
-    bone = pb.bone
-    rest_local = bone.matrix_local if bone.parent is None else bone.parent.matrix_local.inverted() @ bone.matrix_local
-    rest_inv = rest_local.inverted()
-    locs, rots, scs = [], [], []
-    for i in range(len(frames)):
-        m = Matrix.LocRotScale(Vector(pos[i]), Quaternion(quats[i]), Vector(scale[i]))
-        basis = rest_inv @ m
-        l, r, s = basis.decompose()
-        locs.append(tuple(l))
-        rots.append(tuple(r))
-        scs.append(tuple(s))
+    locs, rots, scs = _bone_channels(t, arm)
     act = arm.animation_data.action if arm.animation_data and arm.animation_data.action else None
     if act is None or act.get("cs_anim") != anim.name:
         act = bpy.data.actions.new(anim.name)
@@ -604,6 +627,7 @@ def _key_pose_bone(anim, t, arm, frames, pos, quats, scale):
             co[0::2] = frames
             co[1::2] = v[:, i]
             fc.keyframe_points.foreach_set("co", co)
+            fc.keyframe_points.foreach_set("interpolation", [1] * len(frames))  # LINEAR
             fc.update()
 
 
@@ -717,7 +741,8 @@ def place_props(pkg, world, ctx: Context, parent_col, root, label, report):
     return count
 
 
-def import_level(pkg, ctx: Context, parent_col, report):
+def import_level(pkg, ctx: Context, parent_col, report, source=None):
+    """source: where the package came from, for the aircraft that cinematics need from another one."""
     t0 = time.time()
     label = os.path.splitext(os.path.basename(pkg.name))[0]
     col = bu.new_collection(f"CS_Xbox_{label}", parent_col)
@@ -730,7 +755,7 @@ def import_level(pkg, ctx: Context, parent_col, report):
     # placed unit instances: their root matrix is the world placement
     units_col = bu.new_collection(f"{label}_units", col)
     n_units = 0
-    objs_by_model = {}
+    objs_by_model, roots = {}, {}
     for e in _models_in(pkg, True):
         damage_model = is_damage_model(e.base_name)
         if damage_model and ctx.opts.damage_states == "OFF":
@@ -747,6 +772,7 @@ def import_level(pkg, ctx: Context, parent_col, report):
                                  lightmapped=True, in_damage=damage_model)
         r["cs_model"] = e.base_name
         objs_by_model[e.instance_name] = (objs, {n.name for n in model.nodes})
+        roots[e.instance_name] = r
         n_units += 1
     # terrain and water chunks of the world section (world-space vertices)
     world_col = bu.new_collection(f"{label}_world", col)
@@ -770,7 +796,7 @@ def import_level(pkg, ctx: Context, parent_col, report):
             n_chunks += 1
     n_props = place_props(pkg, world, ctx, col, root, label, report)
     # level animations (doors, turrets, falling buildings...) onto the units they belong to
-    n_anim = 0
+    n_anim = longest = 0
     if ctx.opts.animations:
         for e in pkg.of_type(xbox_package.TYPE_ANIM):
             try:
@@ -778,10 +804,22 @@ def import_level(pkg, ctx: Context, parent_col, report):
             except Exception:
                 continue
             for objs in _level_anim_units(anim, objs_by_model):
-                n_anim += apply_animation(anim, objs, ctx.opts)
+                applied = apply_animation(anim, objs, ctx.opts)
+                n_anim += applied
+                if applied:
+                    longest = max(longest, anim.frame_count)
+        if n_anim:
+            bu.set_scene_range(math.ceil(_scene_frame(longest, ctx.opts)), ctx.opts.fps)
     ctx.lightmap = None
+    scenes = ""
+    if ctx.opts.cinematics:
+        from . import xbox_cinematics
+        count, cameras, absent = xbox_cinematics.import_cinematics(
+            pkg, ctx, col, root, {k: (roots[k], v[0]) for k, v in objs_by_model.items()},
+            lambda: xbox_cinematics.player_entry(source, ctx), report)
+        scenes = f"{count} cinematics with {cameras} cameras" + (f" ({absent} units not in the level)" if absent else "") + ", "
     report(f"Crimson Skies Xbox level {label}: {n_units} units, {n_chunks} terrain/water chunks, {n_props} props, "
-           f"{n_anim} animation tracks{ctx.summary()}, {len(ctx.images.images)} textures "
+           f"{n_anim} animation tracks{ctx.summary()}, {scenes}{len(ctx.images.images)} textures "
            f"in {time.time() - t0:.1f}s")
     return col
 
@@ -843,7 +881,7 @@ def import_models(pkg, ctx: Context, parent_col, report, pattern="", with_anims=
             n_anim += apply_animation(anim, best[3], ctx.opts, arm)
         if n_anim:
             longest = max((a.frame_count for a in anims), default=0)
-            bu.set_scene_range(longest + 1, ctx.opts.fps)
+            bu.set_scene_range(math.ceil(_scene_frame(longest, ctx.opts)), ctx.opts.fps)
     report(f"Crimson Skies Xbox {label}: {len(built)} models, {ctx.stats['objects']} objects, "
            f"{n_anim} animation tracks{ctx.summary()}, {len(ctx.images.images)} textures "
            f"in {time.time() - t0:.1f}s")
@@ -853,7 +891,7 @@ def import_models(pkg, ctx: Context, parent_col, report, pattern="", with_anims=
 def options_from_prefs(p) -> dict:
     """XboxOptions keywords from the add-on preferences (the Xbox game ships no LODs)."""
     return dict(import_collisions=p.import_collisions, damage_states=p.damage_states, animations=p.animations,
-                pack_images=p.pack_images, team_skin=p.team_skin)
+                cinematics=p.cinematics, pack_images=p.pack_images, team_skin=p.team_skin)
 
 
 def import_path(path: str, opts: XboxOptions, report=print):
@@ -905,7 +943,7 @@ def import_path(path: str, opts: XboxOptions, report=print):
             if mode == "AUTO":
                 mode = "LEVEL" if pkg.is_level and not model_pattern else "ANIMS"
             if mode == "LEVEL":
-                cols.append(import_level(pkg, ctx, None, report))
+                cols.append(import_level(pkg, ctx, None, report, src))
             else:
                 cols.append(import_models(pkg, ctx, None, report, model_pattern, with_anims=(mode != "MODELS")))
         return cols

@@ -186,11 +186,15 @@ class CS_OT_import_xbox(bpy.types.Operator, ImportHelper, _XboxProps):
     lightmaps: BoolProperty(name="Lightmaps", default=True,
                             description="Show levels in their baked light, as the game does: terrain, buildings and props "
                                         "don't react to lamps. Turn off to light a level yourself")
+    cinematics: BoolProperty(name="Cinematics", default=False,
+                             description="Add a level's story cinematics: animated cameras and units, one scene after another on the "
+                                         "timeline, with the cuts as markers")
 
     def execute(self, context):
         from . import xbox_import
         kw = _props(self, _XboxProps, **_shared(xbox_import.options_from_prefs), entry=self.entry, mode=self.mode,
-                    arrange_spacing=self.arrange_spacing, lightmaps=self.lightmaps, team_skin=self.team_skin)
+                    arrange_spacing=self.arrange_spacing, lightmaps=self.lightmaps, team_skin=self.team_skin,
+                    cinematics=self.cinematics)
         xbox_import.import_path(self.filepath, xbox_import.XboxOptions(**kw), _report(self))
         return {"FINISHED"}
 

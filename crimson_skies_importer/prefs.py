@@ -83,6 +83,9 @@ class CS_AddonPreferences(bpy.types.AddonPreferences):
                                 description="Damage panels, damage-state variants, destroyed pieces and debris")
     animations: BoolProperty(name="Animations", default=True, update=_save,
                              description="Import animations as actions")
+    cinematics: BoolProperty(name="Cinematics", default=False, update=_save,
+                             description="Add a level's story cinematics: animated cameras and units, one scene after another on the "
+                                         "timeline, with the cuts as markers")
     pack_images: BoolProperty(name="Pack Images", default=True, update=_save,
                               description="Pack decoded textures into the .blend")
     pc_livery: EnumProperty(name="Livery", items=_livery_items(), default="fortune", update=_save,
@@ -119,11 +122,12 @@ def draw_import_options(lay, p, browser=True):
     if not browser or p.platform == "PC":
         lay.prop(p, "pc_livery")
     if not browser or p.platform == "XBOX":
+        lay.prop(p, "cinematics")
         lay.prop(p, "team_skin")
 
 
 _KEYS = ("platform", "pc_path", "xbox_path", "import_lods", "import_collisions", "damage_states", "animations",
-         "pack_images", "pc_livery", "team_skin")
+         "pack_images", "pc_livery", "team_skin", "cinematics")
 
 
 class _Defaults:

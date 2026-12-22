@@ -10,6 +10,10 @@ they can run at the same time:
                    (one level: xbox_layers:CH_Boss)
     xbox_lightmap  levels show their baked light without lamps, on every mesh that asks for it
     xbox_normals   normal maps bend the light as the tangent frames in the file do
+    xbox_anims     .anm keys play at the game's 15 frames a second, and are smooth between keys
+    xbox_cin       every cinematic on the disc reads to its end
+    xbox_cinematics  a level's scenes: cameras, units, cuts and visibility as the files say, and the level as it
+                   is without them at any other time (one level: xbox_cinematics:SH_Seaplane)
     xbox_water     water renders as the game's water shader computes it from the file
     pc_billboards  facade cards face the scene camera, and follow it when it is swapped
     pc_sky         the sky follows the scene camera, and nothing in the level reaches it
@@ -32,7 +36,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from blender_test import PC, XBOX_ISO, frame_and_render  # noqa: E402
 from crimson_skies_importer import billboards, pc_import, xbox_import  # noqa: E402
-from crimson_skies_importer.formats import pc_gamez, xbox_model, xbox_package, xbox_texture, xbox_world  # noqa: E402
+from crimson_skies_importer.formats import pc_gamez, xbox_anim, xbox_cin, xbox_model, xbox_package, xbox_texture, xbox_world  # noqa: E402
 
 OUT = os.environ.get("CS_TEST_OUT", r"E:\tests\CrimsonSkies_Importer_20261221")
 SCATTER_TOTAL = 11363  # props in the 14 levels that have any
@@ -718,6 +722,161 @@ def test_pc_normals():
         check(len(mixed) > 50 and np.percentile(a, 99) < 1.0,
               f"{label}: {len(mixed)} mixed meshes, stored normals kept (99% within {np.percentile(a, 99):.2f} deg)")
         check(np.percentile(b, 99) < 1.0, f"{label}: polygons without normals are flat ({np.percentile(b, 99):.2f} deg)")
+
+
+
+def test_xbox_anims():
+    """Each imported action against its .anm: the time of every key, and the pose half way between keys
+    (a flipped quaternion sign or stepped keys show there), on objects and pose bones."""
+    src = xbox_package.Source(XBOX_ISO)
+    for entry, fps in (("PandoraBridge.bin:Char_PandoraWorker.x", 30), ("PandoraBridge.bin:Char_PandoraWorker.x", 24),
+                       ("AX_Boss.bin", 30)):
+        fresh()
+        xbox_import.import_path(XBOX_ISO, xbox_import.XboxOptions(entry=entry, fps=fps), quiet)
+        anims = {}
+        for e in src.package(entry.split(":")[0]).of_type(4):
+            a = xbox_anim.read(e.data())
+            anims.setdefault(a.name, a)
+        first = min(t.frames[0] for a in anims.values() for t in a.tracks if len(t.frames))
+        check(first == -1, f"{entry}: keys start at frame {first:g}")
+        curves = late = stepped = flips = 0
+        for act in bpy.data.actions:
+            name, _, target = act.name.partition("|")
+            a = anims.get(act.get("cs_anim") or name)
+            if a is None:
+                continue
+            for fc in act.layers[0].strips[0].channelbag(act.slots[0]).fcurves:
+                if target:  # an object's; the action's name is cut short
+                    t = next((t for t in a.tracks if t.target.startswith(target)), None)
+                else:
+                    t = next((t for t in a.tracks if t.target == fc.data_path.split('"')[1]), None)
+                if t is None:
+                    continue
+                co = np.empty(len(fc.keyframe_points) * 2)
+                fc.keyframe_points.foreach_get("co", co)
+                at, val = co[0::2], co[1::2]
+                curves += 1
+                late += len(at) != len(t.frames) or np.abs((at - 1) / fps - t.frames / 15).max() > 1e-3
+                mid = (at[1:] + at[:-1]) / 2
+                want = (val[1:] + val[:-1]) / 2
+                got = np.array([fc.evaluate(m) for m in mid])
+                stepped += len(mid) > 0 and np.abs(got - want).max() > 1e-3 * max(1.0, np.abs(val).max())
+                if fc.data_path.endswith("rotation_quaternion") and fc.array_index == 0:
+                    bag = act.layers[0].strips[0].channelbag(act.slots[0]).fcurves
+                    q = np.array([[k.co[1] for k in bag.find(fc.data_path, index=i).keyframe_points] for i in range(4)])
+                    flips += int((np.einsum("ij,ij->j", q[:, 1:], q[:, :-1]) < 0).sum())
+        rate = bpy.context.scene.render.fps
+        check(curves > 50 and rate == fps, f"{entry}: {curves} curves in a scene of {rate} fps")
+        check(late == 0 and stepped == 0 and flips == 0,
+              f"{entry}: {late} curves off the game's time, {stepped} not linear, {flips} quaternion flips")
+
+
+
+def test_xbox_cin():
+    src = xbox_package.Source(XBOX_ISO)
+    seen, entries, moving, kinds = {}, 0, 0, [0, 0]
+    for name in src.package_names():
+        if ".zip/" in name:
+            continue
+        for e in src.package(name).of_type(5):
+            entries += 1
+            data = e.data()
+            if hash(data) in seen:
+                continue
+            try:
+                c = xbox_cin.read(data)
+            except Exception as exc:
+                check(False, f"{name} {e.name}: {exc}")
+                continue
+            seen[hash(data)] = c
+            kinds[data[0]] += 1
+            norms = [np.abs(np.linalg.norm(t.quat, axis=1) - 1).max() for a in c.slots for t in a.tracks if len(t.quat)]
+            moving += bool(norms) and max(norms) > 1e-3
+    check((entries, len(seen), kinds) == (3025, 2200, [33, 2167]), f"{entries} cinematics, {len(seen)} distinct, {kinds}")
+    check(moving == 0, f"{moving} with rotations that are no unit quaternions")
+
+
+def _d3d(pos):
+    return Vector((pos[0], pos[2], pos[1]))
+
+
+def test_xbox_cinematics(levels=("SH_Seaplane", "AX_Scouting", "CH_Warehouse")):
+    src = xbox_package.Source(XBOX_ISO)
+    for level in levels:
+        cins = {os.path.splitext(e.name)[0]: xbox_cin.read(e.data()) for e in src.package(f"{level}.bin").of_type(5)}
+
+        def state(scene, frame):
+            scene.frame_set(frame)
+            deps = bpy.context.evaluated_depsgraph_get()
+            out = {}
+            for o in bpy.data.objects:
+                if o.type != "MESH":
+                    continue
+                e = o.evaluated_get(deps)
+                out[o.name] = (np.array(e.matrix_world), o.hide_render, o.hide_viewport)
+            return out
+
+        fresh()
+        xbox_import.import_path(XBOX_ISO, xbox_import.XboxOptions(entry=f"{level}.bin"), quiet)
+        plain = {f: state(bpy.context.scene, f) for f in (1, 5000)}
+        fresh()
+        log = []
+        xbox_import.import_path(XBOX_ISO, xbox_import.XboxOptions(entry=f"{level}.bin", cinematics=True), log.append)
+        sc = bpy.context.scene
+        rate = sc.render.fps / 15
+        cams = {}
+        for o in bpy.data.objects:
+            if o.type == "CAMERA":
+                name, _, number = o.name.rpartition(" camera")
+                cams.setdefault(name, {})[int(number)] = o
+        check(len(cams) > 0 and sc.camera is not None, f"{level}: {log[-1]}")
+        worst = turn = place = unit_count = 0.0
+        cuts_ok = True
+        ends = []
+        for name, by_number in cams.items():
+            cin = cins[name]
+            strip = next(iter(by_number.values())).animation_data.nla_tracks["Cinematics"].strips[0]
+            start = strip.frame_start
+            ends.append((start, start + (cin.frame_count - 1) * rate))
+            shift = None
+            for f in sorted({0, 1, cin.frame_count // 3, cin.frame_count // 2, cin.frame_count - 1}):
+                sc.frame_set(int(start + f * rate))
+                bpy.context.evaluated_depsgraph_get()
+                for number, track in cin.cameras().items():
+                    m = by_number[number].matrix_world
+                    if cin.is_relative:  # everything is moved by one matrix, the outhouse's
+                        shift = m.translation - _d3d(track.pos[f]) if shift is None else shift
+                        continue
+                    worst = max(worst, (m.translation - _d3d(track.pos[f])).length)
+                    x, y, z, w = (float(v) for v in track.quat[f])
+                    look = Vector((2 * (x * z + y * w), 1 - 2 * (x * x + y * y), 2 * (y * z - x * w)))
+                    turn = max(turn, np.degrees((m.to_3x3() @ Vector((0, 0, -1))).angle(look)))
+                for a in cin.units():
+                    t = next((t for t in a.tracks if t.target == "Model_Root"), None)
+                    o = next((o for o in bpy.data.objects if o.name.lower() == a.name.lower()), None)
+                    if t is None or o is None or cin.is_relative:
+                        continue
+                    unit_count += 1
+                    place = max(place, (o.matrix_world.translation - _d3d(t.pos[f])).length)
+            want = [1] if not any(c.lower().startswith("setcam") for f, c in cin.commands() if f < 0) else []
+            want += [int("".join(filter(str.isdigit, c))) for f, c in cin.commands()
+                     if c.lower().startswith("setcam") and f < cin.frame_count]
+            want = [n for i, n in enumerate(want) if n in by_number and (i == 0 or want[i - 1] != n)]
+            got = [int(m.camera.name.rpartition("camera")[2]) for m in sorted(sc.timeline_markers, key=lambda m: m.frame)
+                   if m.camera in by_number.values()]
+            cuts_ok &= got == want
+        check(worst < 0.01 and turn < 0.1, f"{level}: cameras off by {worst:.4f} units and {turn:.3f} degrees")
+        check(place < 0.01, f"{level}: units off by {place:.4f} at {unit_count:.0f} places")
+        check(cuts_ok, f"{level}: cuts follow setcam")
+        ends.sort()
+        check(all(a[1] < b[0] for a, b in zip(ends, ends[1:])) and ends[-1][1] <= sc.frame_end, f"{level}: scenes don't overlap")
+        now = state(sc, 5000)
+        base = plain[5000]
+        moved = [k for k, v in base.items() if k in now and np.abs(now[k][0] - v[0]).max() > 1e-2]
+        hidden = [k for k, v in base.items() if k in now and now[k][1:] != v[1:]]
+        extra = [k for k, v in now.items() if k not in base and not v[1]]
+        check(not moved and not hidden and not extra and set(base) <= set(now),
+              f"{level}: after the scenes {len(base)} meshes are as without them; moved {moved[:4]}, visibility {hidden[:4]}, left over {extra[:4]}")
 
 
 if __name__ == "__main__":
