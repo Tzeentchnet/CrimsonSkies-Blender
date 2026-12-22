@@ -1,14 +1,11 @@
 """Crimson Skies: High Road to Revenge (Xbox) texture entries (package entry type 2).
 
 Header, 11 bytes:
-    u16 width, u16 height, u8 mip count, u8 flags, u8 flags2, u32 format, then per mip
-    {u32 byte size, data}.
-Format codes seen on the disc (bytes per pixel of the top mip in brackets):
-    1  DXT1 (0.5)          3  DXT3-style (1)       5  DXT5 (1)
-    6  16-bit, linear rows padded to 64 bytes (alpha "~a" masks)
-    14 A4R4G4B4 swizzled (2)   15/16/20 A8R8G8B8 swizzled (4)   17 16-bit linear (2)
-    19 P8 swizzled, 256 x BGRA palette after the mips (lightmap atlases)
-Uncompressed Xbox textures are stored swizzled (Morton order) unless flagged linear.
+    u16 width, u16 height, u8 mip count, u16 flags, u32 format, then per mip {u32 byte size, data}.
+The format numbers are the game's own; FORMATS below maps them as the switch in its default.xbe
+does. The disc uses 1, 3, 5, 6, 14, 15, 16, 17, 19 and 20.
+"Swizzled" formats are stored in Morton order, "linear" ones in rows padded to 64 bytes.
+P8 is followed by a 256 x BGRA palette after the last mip.
 """
 
 from __future__ import annotations
@@ -99,10 +96,6 @@ def decode_dxt(data: bytes, w: int, h: int, kind: str) -> np.ndarray:
     return np.ascontiguousarray(img[:h, :w])
 
 
-def _morton_table(n: int, bit_offset: int, width_bits: int, height_bits: int):
-    pass
-
-
 def unswizzle(raw: np.ndarray, w: int, h: int) -> np.ndarray:
     """Xbox (NV2A) swizzle: texel (x, y) lives at the interleave of x and y bits, x first,
     for the bits both dimensions share; leftover bits of the longer side come after."""
@@ -137,79 +130,71 @@ def _argb4444(v: np.ndarray):
                     axis=-1).astype(np.uint8)
 
 
-def _argb1555(v: np.ndarray):
-    v = v.astype(np.uint32)
-    return np.stack([((v >> 10) & 31) * 255 // 31, ((v >> 5) & 31) * 255 // 31, (v & 31) * 255 // 31,
-                     np.where(v & 0x8000, 255, 0)], axis=-1).astype(np.uint8)
-
-
 def _rgb565(v: np.ndarray):
     v = v.astype(np.uint32)
     return np.stack([((v >> 11) & 31) * 255 // 31, ((v >> 5) & 63) * 255 // 63, (v & 31) * 255 // 31,
                      np.full(v.shape, 255)], axis=-1).astype(np.uint8)
 
 
+def _a8l8(v: np.ndarray):
+    lum = (v & 0xFF).astype(np.uint8)
+    return np.stack([lum, lum, lum, (v >> 8).astype(np.uint8)], axis=-1)
+
+
+def _bump(raw: np.ndarray):
+    """Signed bump map as a normal-map colour. Bytes: 0, vertical slope, horizontal slope (both
+    signed), mask (unsigned)."""
+    slope = raw[..., 1:3] ^ 0x80  # signed -> 128-biased
+    return np.stack([slope[..., 1], slope[..., 0], np.full(raw.shape[:-1], 255, np.uint8), raw[..., 3]], axis=-1)
+
+
+FLAG_AMAP, FLAG_MOD2X_DMAP, FLAG_ALPHA_DMAP, FLAG_NO_COMPRESS = 0x002, 0x004, 0x008, 0x010
+FLAG_BUMP_MAP, FLAG_NORMAL_MAP, FLAG_DYNAMIC, FLAG_LINEAR = 0x020, 0x040, 0x080, 0x100
+
+# format -> (pixel layout, swizzled). The game loads 2 as DXT3 and 4 as DXT5. The formats left out
+# (0 unknown, 10 linear P8, 11 render target, 12/13 depth, 21 linear bump) aren't on the disc.
 FORMATS = {
-    1: ("DXT1", 0.5),
-    3: ("DXT3", 1),
-    5: ("DXT5", 1),
-    19: ("P8", 1),
-    6: ("A8L8LIN", 2),
-    14: ("RGB565", 2),
-    17: ("RGB565LIN", 2),
-    15: ("ARGB8888", 4),
-    16: ("ARGB8888", 4),
-    20: ("ARGB8888", 4),
+    1: ("DXT1", False), 2: ("DXT3", False), 3: ("DXT3", False), 4: ("DXT5", False), 5: ("DXT5", False),
+    6: ("R5G6B5", False), 7: ("X8R8G8B8", False), 8: ("A8R8G8B8", False), 9: ("A4R4G4B4", False),
+    14: ("R5G6B5", True), 15: ("X8R8G8B8", True), 16: ("A8R8G8B8", True), 17: ("A4R4G4B4", True),
+    18: ("A8L8", True), 19: ("P8", True), 20: ("Q8W8V8U8", True),
 }
+_WORD = {"R5G6B5": _rgb565, "A4R4G4B4": _argb4444, "A8L8": _a8l8}
+
+
+def _texels(payload, w, h, bpp, swizzled):
+    """The top mip as (h, w, bpp) bytes in row order."""
+    if swizzled:
+        return unswizzle(np.frombuffer(payload, np.uint8, count=w * h * bpp).reshape(-1, bpp), w, h)
+    pitch = len(payload) // h
+    return np.frombuffer(payload, np.uint8, count=pitch * h).reshape(h, pitch)[:, :w * bpp].reshape(h, w, bpp)
 
 
 def parse(data: bytes, name: str = "") -> XTexture:
     if len(data) < 15:
         raise FormatError(f"texture {name}: too short")
-    w, h = struct.unpack_from("<HH", data, 0)
-    mips, f1, f2, fmt = data[4], data[5], data[6], data[7]
-    size = struct.unpack_from("<I", data, 11)[0]
+    w, h, mips, flags, fmt, size = struct.unpack_from("<HHBHII", data, 0)
     payload = data[15:15 + size]
-    t = XTexture()
-    t.name, t.width, t.height, t.mips, t.format, t.flags = name, w, h, mips, fmt, (f1, f2)
-    kind = FORMATS.get(fmt, (None, 0))[0]
-    if kind is None:
-        # unknown: guess from the size
-        bpp = size / max(1, w * h)
-        kind = {0.5: "DXT1", 1: "DXT5", 2: "ARGB4444", 4: "ARGB8888"}.get(bpp)
-        if kind is None:
-            raise FormatError(f"texture {name}: unknown format {fmt}")
-    if kind == "P8":
-        # 8-bit swizzled indices; the 256-colour B,G,R,A palette follows the mip chain
+    layout, swizzled = FORMATS.get(fmt, (None, False))
+    if layout is None:
+        raise FormatError(f"texture {name}: unsupported format {fmt}")
+    if layout.startswith("DXT"):
+        rgba = decode_dxt(payload, w, h, layout)
+    elif layout == "P8":
+        # the 256-colour B,G,R,A palette follows the mip chain
         pal = np.frombuffer(data, dtype=np.uint8, count=1024, offset=len(data) - 1024).reshape(256, 4)
-        idx = unswizzle(np.frombuffer(payload, dtype=np.uint8, count=w * h), w, h).reshape(h, w)
-        rgba = _argb8888(pal[idx])
+        rgba = _argb8888(pal[_texels(payload, w, h, 1, swizzled)[..., 0]])
         rgba[..., 3] = 255
-    elif kind.startswith("DXT"):
-        rgba = decode_dxt(payload, w, h, kind)
-    elif kind == "ARGB8888":
-        raw = np.frombuffer(payload, dtype=np.uint8, count=w * h * 4).reshape(-1, 4)
-        rgba = _argb8888(unswizzle(raw, w, h)).reshape(h, w, 4)
-    elif kind == "ARGB4444":
-        raw = np.frombuffer(payload, dtype="<u2", count=w * h)
-        rgba = _argb4444(unswizzle(raw, w, h)).reshape(h, w, 4)
-    elif kind == "RGB565":
-        raw = np.frombuffer(payload, dtype="<u2", count=w * h)
-        rgba = _rgb565(unswizzle(raw, w, h).reshape(h, w))
-    elif kind in ("A8L8LIN", "RGB565LIN"):
-        pitch = len(payload) // max(1, h)
-        rows = np.frombuffer(payload, dtype=np.uint8, count=pitch * h).reshape(h, pitch)[:, :w * 2]
-        v = rows.copy().view("<u2").reshape(h, w)
-        if kind == "RGB565LIN":
-            rgba = _rgb565(v)
-        else:  # two 8-bit channels; the high one is the mask the "~a" maps carry
-            m = (v >> 8).astype(np.uint8)
-            rgba = np.stack([m, m, m, np.full(m.shape, 255, np.uint8)], axis=-1)
+    elif layout in _WORD:
+        rgba = _WORD[layout](_texels(payload, w, h, 2, swizzled).copy().view("<u2")[..., 0])
+    elif layout == "Q8W8V8U8":
+        rgba = _bump(_texels(payload, w, h, 4, swizzled))
     else:
-        raise FormatError(f"texture {name}: unsupported {kind}")
-    t.rgba = rgba
-    if rgba.ndim == 2:
-        rgba = rgba.reshape(h, w, 4)
+        rgba = _argb8888(_texels(payload, w, h, 4, swizzled))
+        if layout == "X8R8G8B8":
+            rgba[..., 3] = 255
+    t = XTexture()
+    t.name, t.width, t.height, t.mips, t.format, t.flags = name, w, h, mips, fmt, flags
     t.rgba = rgba
     t.has_alpha = bool((rgba[..., 3] < 255).any())
     return t

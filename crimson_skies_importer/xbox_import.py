@@ -109,14 +109,14 @@ class Context:
             a = t.rgba[..., 3]
             # Only DXT1's 1-bit punch-through alpha (and the uncompressed effect formats) is
             # transparency; DXT3/5 alpha carries blend weights and masks (sh_valcano: detail mix).
-            cutout = t.format == 1 or t.format in (14, 15, 16, 20)
+            cutout = t.format == 1 or t.format in (14, 15, 16)
             self.alpha_info[name.lower()] = float(np.mean(a < 64)) if (t.has_alpha and cutout) else 0.0
             return t.rgba, t.has_alpha
         return self.images.get(name, load)
 
     def material(self, mesh: xbox_model.XMesh, lightmapped: bool, uv_names):
         tex = mesh.textures
-        key = (tuple(sorted(tex.items())), mesh.color, lightmapped and self.lightmap is not None)
+        key = (tuple(sorted(tex.items())), mesh.diffuse, lightmapped and self.lightmap is not None)
         mat = self.materials.get(key)
         if mat is not None:
             return mat
@@ -143,7 +143,7 @@ class Context:
         if spec.image is not None:
             frac = self.alpha_info.get(base.lower(), 0.0)
             spec.use_alpha = frac > 0.005
-        c = mesh.color
+        c = mesh.diffuse
         rgb = (((c >> 16) & 255) / 255.0, ((c >> 8) & 255) / 255.0, (c & 255) / 255.0)
         if c != 0xFFFFFFFF and c != 0:
             spec.color = rgb if spec.image is None else tuple(min(1.0, x) for x in rgb)
@@ -166,7 +166,7 @@ class Context:
             spec.lightmap = self.lightmap
             spec.lightmap_uv = "UV3"
         mat = bu.build_material(spec)
-        mat["cs_shader"] = mesh.shader
+        mat["cs_render_state"] = mesh.render_state
         mat["cs_textures"] = ", ".join(f"{k}:{v}" for k, v in sorted(tex.items()))
         self.materials[key] = mat
         return mat
@@ -224,7 +224,7 @@ def build_model(model: xbox_model.XModel, ctx: Context, collection, parent=None,
     filtered or moved as damage."""
     objs = {}
     by_index = {}
-    skinned = model.version == 2
+    skinned = model.skinned
     base = collection
 
     def make(node, parent_obj, depth, hidden=False, coll=collection, damage=in_damage):
@@ -247,7 +247,7 @@ def build_model(model: xbox_model.XModel, ctx: Context, collection, parent=None,
         else:
             obj = bu.new_object(name, data, coll, parent_obj)
         obj.matrix_basis = d3d_matrix(node.matrix)
-        obj["cs_kind"] = node.kind
+        obj["cs_node_flags"] = node.flags
         obj["cs_node_index"] = node.index
         if role == "collision":
             obj["cs_collision"] = True
@@ -272,11 +272,11 @@ def build_model(model: xbox_model.XModel, ctx: Context, collection, parent=None,
         root.name = label
     root["cs_model"] = model.name
     if skinned:
-        _build_skin(model, ctx, collection, root, by_index, label or model.name, in_damage)
+        _build_skin(model, ctx, collection, root, label or model.name, in_damage)
     return root, objs, by_index
 
 
-def _build_skin(model, ctx, collection, root, by_index, label, in_damage=False):
+def _build_skin(model, ctx, collection, root, label, in_damage=False):
     """Armature over every node, skinned meshes deformed by it."""
     bpy.context.view_layer.update()
     arm_data = bpy.data.armatures.new(f"{label}_armature")
@@ -288,14 +288,17 @@ def _build_skin(model, ctx, collection, root, by_index, label, in_damage=False):
         o.select_set(False)
     arm.select_set(True)
     bpy.ops.object.mode_set(mode="EDIT")
-    root_inv = root.matrix_world.inverted()
+    # node transforms in the root's space, from the file: Blender leaves matrix_world stale on the
+    # hidden helper nodes
+    placed = {}
+    for n in model.nodes:
+        placed[n.index] = Matrix.Identity(4) if n.parent is None else placed[n.parent.index] @ d3d_matrix(n.matrix)
     edit = {}
     for n in model.nodes:
         if n.index == 0:
             continue
         eb = arm_data.edit_bones.new(n.name or f"node{n.index}")
-        mw = root_inv @ by_index[n.index].matrix_world
-        loc, rot, _sc = mw.decompose()
+        loc, rot, _sc = placed[n.index].decompose()
         eb.head = (0, 0, 0)
         eb.tail = (0, 0.1, 0)
         eb.matrix = Matrix.Translation(loc) @ rot.to_matrix().to_4x4()
@@ -323,9 +326,13 @@ def _build_skin(model, ctx, collection, root, by_index, label, in_damage=False):
             obj.hide_render = True
         elif ctx.opts.hide_helpers and _HIDE.search(n.name or ""):
             bu.hide(obj, True)
+        # skinned parts sit at the model's origin; rigid ones (a hammer, effect cards) don't
+        obj.matrix_basis = placed[n.index]
+        if not n.joints and n.index:  # no joints: the part moves with its own node
+            obj.vertex_groups.new(name=names[n.index]).add(range(len(me.vertices)), 1.0, "ADD")
         offset = 0
         for m in n.meshes:
-            if m.weights is not None and m.joints:
+            if n.joints:
                 groups = {}
                 w = np.concatenate([m.weights, (1.0 - m.weights.sum(axis=1))[:, None]], axis=1)
                 for vi in range(len(m.positions)):
@@ -334,9 +341,9 @@ def _build_skin(model, ctx, collection, root, by_index, label, in_damage=False):
                         if wt <= 1e-4:
                             continue
                         slot = int(round((m.registers[vi, k] - 3) / 3))
-                        if not (0 <= slot < len(m.joints)):
+                        if not (0 <= slot < len(n.joints)):
                             continue
-                        jn = names.get(m.joints[slot][0])
+                        jn = names.get(n.joints[slot][0])
                         if jn is None:
                             continue
                         g = groups.get(jn) or obj.vertex_groups.get(jn) or obj.vertex_groups.new(name=jn)
@@ -486,7 +493,7 @@ def import_level(pkg, ctx: Context, parent_col, report):
             if k.endswith("$lmap.tga") and e.package is pkg:
                 ctx.lightmap = ctx.image(e.name)
                 break
-    # placed, lightmapped unit instances: their root matrix is the world placement
+    # placed unit instances (static ones are lightmapped): their root matrix is the world placement
     units_col = bu.new_collection(f"{label}_units", col)
     n_units = 0
     objs_by_model = {}
@@ -503,7 +510,7 @@ def import_level(pkg, ctx: Context, parent_col, report):
         if damage_model and ctx.opts.damage_states == "HIDDEN":
             target = ctx.aux_collection("Damage", units_col)
         r, objs, _ = build_model(model, ctx, target, root, label=e.instance_name,
-                                 lightmapped=bool(model.flags & 0x100), in_damage=damage_model)
+                                 lightmapped=bool(model.flags & xbox_model.MODEL_STATIC), in_damage=damage_model)
         r["cs_model"] = e.base_name
         objs_by_model[e.instance_name] = (objs, {n.name for n in model.nodes})
         n_units += 1
