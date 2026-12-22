@@ -6,6 +6,10 @@ The format numbers are the game's own; FORMATS below maps them as the switch in 
 does. The disc uses 1, 3, 5, 6, 14, 15, 16, 17, 19 and 20.
 "Swizzled" formats are stored in Morton order, "linear" ones in rows padded to 64 bytes.
 P8 is followed by a 256 x BGRA palette after the last mip.
+
+Cube maps (package entry type 3), header 16 bytes:
+    u32 width, u32 height, u32 format, u32 mip count, then for each face (+X, -X, +Y, -Y, +Z, -Z)
+    its mip chain as above.
 """
 
 from __future__ import annotations
@@ -148,6 +152,8 @@ def _bump(raw: np.ndarray):
     return np.stack([slope[..., 1], slope[..., 0], np.full(raw.shape[:-1], 255, np.uint8), raw[..., 3]], axis=-1)
 
 
+# FLAG_AMAP: an attribute map (~a). Its colours name the surface's materials (materials.db) for the
+# game's collision and projectile impacts; nothing of it is drawn.
 FLAG_AMAP, FLAG_MOD2X_DMAP, FLAG_ALPHA_DMAP, FLAG_NO_COMPRESS = 0x002, 0x004, 0x008, 0x010
 FLAG_BUMP_MAP, FLAG_NORMAL_MAP, FLAG_DYNAMIC, FLAG_LINEAR = 0x020, 0x040, 0x080, 0x100
 
@@ -170,6 +176,20 @@ def _texels(payload, w, h, bpp, swizzled):
     return np.frombuffer(payload, np.uint8, count=pitch * h).reshape(h, pitch)[:, :w * bpp].reshape(h, w, bpp)
 
 
+def _decode(payload, w, h, layout, swizzled) -> np.ndarray:
+    """One mip of any layout but P8 as (h, w, 4) RGBA."""
+    if layout.startswith("DXT"):
+        return decode_dxt(payload, w, h, layout)
+    if layout in _WORD:
+        return _WORD[layout](_texels(payload, w, h, 2, swizzled).copy().view("<u2")[..., 0])
+    if layout == "Q8W8V8U8":
+        return _bump(_texels(payload, w, h, 4, swizzled))
+    rgba = _argb8888(_texels(payload, w, h, 4, swizzled))
+    if layout == "X8R8G8B8":
+        rgba[..., 3] = 255
+    return rgba
+
+
 def parse(data: bytes, name: str = "") -> XTexture:
     if len(data) < 15:
         raise FormatError(f"texture {name}: too short")
@@ -178,23 +198,61 @@ def parse(data: bytes, name: str = "") -> XTexture:
     layout, swizzled = FORMATS.get(fmt, (None, False))
     if layout is None:
         raise FormatError(f"texture {name}: unsupported format {fmt}")
-    if layout.startswith("DXT"):
-        rgba = decode_dxt(payload, w, h, layout)
-    elif layout == "P8":
+    if layout == "P8":
         # the 256-colour B,G,R,A palette follows the mip chain
         pal = np.frombuffer(data, dtype=np.uint8, count=1024, offset=len(data) - 1024).reshape(256, 4)
         rgba = _argb8888(pal[_texels(payload, w, h, 1, swizzled)[..., 0]])
         rgba[..., 3] = 255
-    elif layout in _WORD:
-        rgba = _WORD[layout](_texels(payload, w, h, 2, swizzled).copy().view("<u2")[..., 0])
-    elif layout == "Q8W8V8U8":
-        rgba = _bump(_texels(payload, w, h, 4, swizzled))
     else:
-        rgba = _argb8888(_texels(payload, w, h, 4, swizzled))
-        if layout == "X8R8G8B8":
-            rgba[..., 3] = 255
+        rgba = _decode(payload, w, h, layout, swizzled)
     t = XTexture()
     t.name, t.width, t.height, t.mips, t.format, t.flags = name, w, h, mips, fmt, flags
     t.rgba = rgba
     t.has_alpha = bool((rgba[..., 3] < 255).any())
     return t
+
+
+def parse_cube(data: bytes, name: str = "") -> np.ndarray:
+    """The top mip of a cube map's faces, (6, h, w, 4) RGBA: +X, -X, +Y, -Y, +Z, -Z."""
+    if len(data) < 20:
+        raise FormatError(f"cube map {name}: too short")
+    w, h, fmt, mips = struct.unpack_from("<4I", data, 0)
+    layout, swizzled = FORMATS.get(fmt, (None, False))
+    if layout in (None, "P8"):
+        raise FormatError(f"cube map {name}: unsupported format {fmt}")
+    if w != h or not 0 < w <= 4096 or not 0 < mips <= 13:
+        raise FormatError(f"cube map {name}: {w} x {h}, {mips} mips")
+    faces, off = [], 16
+    for _ in range(6):
+        for mip in range(mips):
+            if off + 4 > len(data):
+                raise FormatError(f"cube map {name}: cut off")
+            size = struct.unpack_from("<I", data, off)[0]
+            if off + 4 + size > len(data):
+                raise FormatError(f"cube map {name}: cut off")
+            if mip == 0:
+                faces.append(_decode(data[off + 4:off + 4 + size], w, h, layout, swizzled))
+            off += 4 + size
+    if off != len(data):
+        raise FormatError(f"cube map {name}: {len(data) - off} unread bytes")
+    return np.stack(faces)
+
+
+def sample_cube(faces: np.ndarray, d: np.ndarray) -> np.ndarray:
+    """The texels a Direct3D cube map shows in the directions d (..., 3), bilinear within a face."""
+    x, y, z = d[..., 0], d[..., 1], d[..., 2]
+    ax, ay, az = np.abs(x), np.abs(y), np.abs(z)
+    on_x, on_y = (ax >= ay) & (ax >= az), (ay > ax) & (ay >= az)
+    face = np.where(on_x, np.where(x > 0, 0, 1), np.where(on_y, np.where(y > 0, 2, 3), np.where(z > 0, 4, 5)))
+    s = np.choose(face, [-z, z, x, x, x, -x])
+    t = np.choose(face, [-y, -y, z, -z, -y, -y])
+    major = np.where(on_x, ax, np.where(on_y, ay, az))
+    n = faces.shape[1]
+    u = np.clip((s / major + 1.0) * n / 2.0 - 0.5, 0, n - 1)
+    v = np.clip((t / major + 1.0) * n / 2.0 - 0.5, 0, n - 1)
+    u0, v0 = u.astype(int), v.astype(int)
+    u1, v1 = np.minimum(u0 + 1, n - 1), np.minimum(v0 + 1, n - 1)
+    fu, fv = (u - u0)[..., None], (v - v0)[..., None]
+    top = faces[face, v0, u0] * (1 - fu) + faces[face, v0, u1] * fu
+    bottom = faces[face, v1, u0] * (1 - fu) + faces[face, v1, u1] * fu
+    return top * (1 - fv) + bottom * fv

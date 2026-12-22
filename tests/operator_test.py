@@ -3,7 +3,7 @@ import os, sys, bpy
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import crimson_skies_importer as addon
 addon.register()
-OUT = r"E:\tests\CrimsonSkies_Importer_20261123"
+OUT = os.environ.get("CS_TEST_OUT", r"E:\tests\CrimsonSkies_Importer_20261123")
 ISO = (r"F:\Recomp_GameSource\Crimson Skies - High Road to Revenge (USA) (En,Fr,De,Zh,Ko)"
        r"\Crimson Skies - High Road to Revenge (USA) (En,Fr,De,Zh,Ko).xiso.iso")
 cases = [

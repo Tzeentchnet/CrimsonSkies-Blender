@@ -5,8 +5,7 @@ A package (.bin: level, aircraft, menu) is
     entries  count x {u32 type, u32 name length, name, u32 size, data}
              type 1 compiled .x model, 2 texture, 3 cube/volume .dds, 4 .anm animation,
              5 .cin cinematic, 6 sound, 7 light/device state
-    world    (levels only) prop-name table, scatter grids, paths, then the terrain and water
-             chunks: each a small wrapper around one mesh record (see xbox_model.read_mesh).
+    world    (levels only) scatter props, paths, terrain and water: see xbox_world.
 The disc keeps aircraft packages inside airplanes.zip (stored, uncompressed) and the levels as
 loose .bin files at the root; this module reads either straight from the .iso.
 """
@@ -16,7 +15,6 @@ from __future__ import annotations
 import fnmatch
 import io
 import os
-import re
 import struct
 import zipfile
 
@@ -99,57 +97,6 @@ class Package:
     @property
     def is_level(self):
         return self.world_offset is not None
-
-    def world_props(self):
-        """The world section's prop-name table (scatter models)."""
-        if self.world_offset is None:
-            return []
-        d, o = self.data, self.world_offset
-        n = struct.unpack_from("<I", d, o)[0]
-        if n > 4096:
-            return []
-        o += 4
-        names = []
-        for _ in range(n):
-            ln = struct.unpack_from("<I", d, o)[0]
-            names.append(d[o + 4:o + 4 + ln].split(b"\0")[0].decode("latin-1"))
-            o += 4 + ln
-        return names
-
-
-_TEX_ANCHOR = re.compile(rb"[\x05-\x80]\x00\x00\x00[ -~]{1,120}\.(?:tga|dds|TGA|DDS)\x00")
-_CHUNK_NAME = re.compile(rb"([\x02-\x40])\x00\x00\x00([A-Za-z_][ -~]{0,62})\x00")
-
-
-def world_meshes(pkg: Package):
-    """Yields (chunk name, mesh) for the terrain/water chunks of a level's world section.
-
-    The chunk wrappers are not decoded; each mesh record is found by validating the whole mesh
-    structure at every texture-name anchor, which the 590 chunks of SH_Tutorial (the count the
-    header declares) all pass and nothing else does."""
-    from . import xbox_model
-
-    if pkg.world_offset is None:
-        return
-    d = pkg.data
-    base = pkg.world_offset
-    view = memoryview(d)[base:]
-    last_end = 0
-    for m in _TEX_ANCHOR.finditer(view):
-        o = m.start() - 16
-        if o < last_end:
-            continue
-        mesh = xbox_model.try_read_mesh(d, base + o, skinned=False)
-        if mesh is None:
-            continue
-        # the chunk's own name is the last short string before the mesh record
-        lo = max(last_end, o - 160)
-        name = "chunk"
-        for nm in _CHUNK_NAME.finditer(view[lo:o]):
-            if nm.group(1)[0] == len(nm.group(2)) + 1:
-                name = nm.group(2).decode("latin-1")
-        last_end = mesh.end - base
-        yield name, mesh
 
 
 # ------------------------------------------------------------------------------------- sources

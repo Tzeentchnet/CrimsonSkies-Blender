@@ -13,7 +13,7 @@ import numpy as np
 from mathutils import Matrix, Quaternion, Vector
 
 from . import blender_util as bu
-from .formats import xbox_anim, xbox_model, xbox_package, xbox_texture
+from .formats import xbox_anim, xbox_model, xbox_package, xbox_texture, xbox_world
 
 # Direct3D left-handed Y-up -> Blender right-handed Z-up: swap Y and Z. Triangles are reversed
 # on the way in: measured against the stored vertex normals, their order is the back face.
@@ -30,6 +30,84 @@ _DAMAGE_NODE = re.compile(r"(_dmg[1-9]\d*$|debris|holedmg|engine_dmg|^collapse$)
 # Whole models that are damage states: debris sets, the falling fuselage of a downed aircraft,
 # collapse and damaged-variant models.
 _DAMAGE_MODEL = re.compile(r"(debris|_dmg\d|_fusalage|collapse|collaspe)", re.I)
+
+
+# The render state whose meshes are added to the picture: neon signs, glows, the moon.
+_ADDITIVE_STATE = 26  # Model_Add
+
+# How each render state layers its textures, from the game's data.zip/ca/res/shaders.db and shaders.zip:
+# (texture slot, operation) in order, over the base texture. A number is an index into the mesh's
+# colour ops, which index _OPERATIONS. Slot k is mapped with UV set k. The environment maps of the
+# *_Env states and the damage textures of Model_Damage_* are not reproduced.
+_OPERATIONS = ("MODULATE", "MODULATE2X", "ADD", "ALPHA")
+_LAYERS = {
+    34: ((1, 0),),                      # Model_Grime
+    35: ((1, 0),),                      # Model_Grime_LMap
+    37: ((1, 0),),                      # Model_Grime_LMap_Env
+    40: ((1, 0), (2, "ADD_LAST")),      # Model_Grime_LMap_Add: lit windows
+    41: ((1, 0), (2, 1)),               # Model_Grime_Grime_LMap
+    42: ((1, 0), (2, 1)),               # Model_Grime_Grime
+    43: ((1, "MODULATE"), (2, "ADD_LAST")),  # Model_Grime_Add
+    51: ((1, "ALPHA"),),                # Model_Detail_Damage: a zeppelin's insignia
+    60: ((1, "MODULATE"),),             # Model_Shoreline, whose slot 1 also masks the opacity
+    70: ((2, "ALPHA"),),                # Model_Detail_Bump_Env
+}
+_DETAIL_STATE = 49  # Model_Detail_Detail_LMap: the base's alpha chooses between two detail maps
+_SHORELINE_STATE = 60
+_BASE_SLOT = {70: 1}  # where it is not slot 0
+# The states drawn with the level's lightmap. The game gives these no other light. (The static
+# model flag doesn't tell: hangars, towers and cave pieces without it have their part of the atlas.)
+_LIGHTMAP_STATES = {32, 33, 35, 37, 40, 41, 49}
+
+ENVIRONMENT_SIZE = (1024, 512)  # reflections as equirectangular images, from 256 x 256 cube faces
+
+
+def _blend_mode(mesh) -> str:
+    """How a mesh is drawn over what is behind it: 'ADD', 'BLEND' or '' (opaque or cut-out).
+
+    Glass, propeller discs, shorelines and smoke have the alpha flag without Z write. With Z write
+    the flag says nothing about transparency: those textures' alpha holds a detail mix or a gloss
+    mask (sh_valcano, the aircraft skins)."""
+    if mesh.render_state == _ADDITIVE_STATE:
+        return "ADD"
+    if mesh.flags & xbox_model.MAT_ALPHA and not mesh.flags & (xbox_model.MAT_ALPHA_TEST | xbox_model.MAT_ZWRITE):
+        return "BLEND"
+    return ""
+
+
+def _is_helper_map(name: str) -> bool:
+    """Normal, bump and attribute maps: never a colour."""
+    return os.path.splitext(name)[0].lower().endswith(("~n", "~b", "~a"))
+
+
+def _base_slot(mesh):
+    """The slot of a mesh's base texture, or None."""
+    slot = _BASE_SLOT.get(mesh.render_state, 0)
+    if slot in mesh.textures and not _is_helper_map(mesh.textures[slot]):
+        return slot
+    return next((k for k in sorted(mesh.textures) if not _is_helper_map(mesh.textures[k])), min(mesh.textures, default=None))
+
+
+def _uv_sets(mesh, lightmapped):
+    """The UV sets a mesh needs: those with values, and those its textures use. A set of zeros
+    counts: the game draws the texture's corner texel then."""
+    used = set(mesh.uv_sets) | {0}
+    if mesh.render_state in _LAYERS or mesh.render_state == _DETAIL_STATE:
+        used |= {k for k in (1, 2) if k in mesh.textures}
+    if lightmapped and mesh.render_state in _LIGHTMAP_STATES:
+        used.add(3)
+    return used
+
+
+def _units_per_texel(mesh, uv_set: int, size: int) -> float:
+    """World units a texel of a size-wide texture covers, to the nearest half mip level."""
+    tri, uv = mesh.positions[mesh.indices].astype(np.float64), mesh.uvs[mesh.indices, uv_set].astype(np.float64)
+    area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1).sum()
+    a, b = uv[:, 1] - uv[:, 0], uv[:, 2] - uv[:, 0]
+    tiles = np.abs(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]).sum()
+    if area <= 0 or tiles <= 0:
+        return 1.0
+    return 2.0 ** (round(2 * math.log2(math.sqrt(area / tiles) / size)) / 2)
 
 
 def is_damage_model(name: str) -> bool:
@@ -70,8 +148,11 @@ class Context:
         self.opts = opts
         self.images = bu.ImageCache("", pack=opts.pack_images, save_dir=opts.image_dir or None)
         self.textures = {}  # lower name -> Entry, first package wins
+        self.cubes = {}  # lower name -> Entry
         self.materials = {}
         self.alpha_info = {}
+        self.has_alpha = {}
+        self.opaque_images = set()  # images whose alpha is something else than transparency
         self.lightmap = None
         self.grid_index = 0
         self.stats = {"objects": 0, "meshes": 0, "damage": 0, "colliders": 0}
@@ -96,6 +177,8 @@ class Context:
     def add_package(self, pkg):
         for k, e in pkg.textures().items():
             self.textures.setdefault(k, e)
+        for e in pkg.of_type(xbox_package.TYPE_CUBE):
+            self.cubes.setdefault(e.name.lower(), e)
 
     def image(self, name):
         if not name:
@@ -107,6 +190,7 @@ class Context:
         def load():
             t = xbox_texture.parse(e.data(), e.name)
             a = t.rgba[..., 3]
+            self.has_alpha[name.lower()] = t.has_alpha
             # Only DXT1's 1-bit punch-through alpha (and the uncompressed effect formats) is
             # transparency; DXT3/5 alpha carries blend weights and masks (sh_valcano: detail mix).
             cutout = t.format == 1 or t.format in (14, 15, 16)
@@ -114,22 +198,29 @@ class Context:
             return t.rgba, t.has_alpha
         return self.images.get(name, load)
 
-    def material(self, mesh: xbox_model.XMesh, lightmapped: bool, uv_names):
-        tex = mesh.textures
-        key = (tuple(sorted(tex.items())), mesh.diffuse, lightmapped and self.lightmap is not None)
+    def _alpha_mode(self, img, transparency: bool):
+        """Blender blackens a colour by a transparent alpha. Where the alpha is a mask instead, the
+        image has to say so; that wins over another material that uses it as transparency."""
+        if img is None or img.alpha_mode == "NONE":
+            return
+        if not transparency:
+            self.opaque_images.add(img.name)
+        img.alpha_mode = "CHANNEL_PACKED" if img.name in self.opaque_images else "STRAIGHT"
+
+    def material(self, mesh: xbox_model.XMesh, lightmapped: bool, object_tint=False):
+        """lightmapped: the mesh is part of a level, so its render state may ask for the lightmap.
+        object_tint: a scatter prop, lit by its object's colour."""
+        tex, state = mesh.textures, mesh.render_state
+        mode = _blend_mode(mesh)
+        lightmapped = lightmapped and self.lightmap is not None and state in _LIGHTMAP_STATES and mode != "ADD"
+        units = _units_per_texel(mesh, 1, 512) if state == _DETAIL_STATE and 1 in tex else None
+        key = (tuple(sorted(tex.items())), mesh.diffuse, state, mesh.color_ops, units,
+               self.lightmap.name if lightmapped else None, mode, object_tint)
         mat = self.materials.get(key)
         if mat is not None:
             return mat
-        names = list(tex.values())
-        base = None
-        for slot in sorted(tex):
-            n = tex[slot]
-            stem = os.path.splitext(n)[0]
-            if "~" not in stem:
-                base = n
-                break
-        if base is None and names:
-            base = tex[min(tex)]
+        slot0 = _base_slot(mesh)
+        base = tex.get(slot0)
         if base and self.opts.team_skin in ("TEAM1", "TEAM2") and "_noteam" in base.lower():
             # multiplayer aircraft ship <name>_noteam / _Team1 / _Team2 variants of the same skin
             i = base.lower().rindex("_noteam")
@@ -137,45 +228,144 @@ class Context:
             if variant.lower() in self.textures:
                 base = variant
         spec = bu.MaterialSpec(os.path.splitext(base)[0] if base else "untextured")
+        spec.display_math = True
         spec.image = self.image(base) if base else None
-        if base and spec.image is None:
-            spec.color = (1.0, 0.0, 1.0)
+        missing = bool(base) and spec.image is None
         if spec.image is not None:
             frac = self.alpha_info.get(base.lower(), 0.0)
-            spec.use_alpha = frac > 0.005
+            spec.use_alpha = frac > 0.005 or (mode == "BLEND" and self.has_alpha.get(base.lower(), False))
+            self._alpha_mode(spec.image, spec.use_alpha)
+        spec.additive = mode == "ADD"
+        spec.object_tint = object_tint
         c = mesh.diffuse
-        rgb = (((c >> 16) & 255) / 255.0, ((c >> 8) & 255) / 255.0, (c & 255) / 255.0)
-        if c != 0xFFFFFFFF and c != 0:
-            spec.color = rgb if spec.image is None else tuple(min(1.0, x) for x in rgb)
-        spec.base_uv = uv_names[0] if uv_names else None
+        if missing:
+            spec.color = (1.0, 0.0, 1.0)
+        elif c != 0xFFFFFFFF and c != 0:
+            spec.color = (((c >> 16) & 255) / 255.0, ((c >> 8) & 255) / 255.0, (c & 255) / 255.0)
+        if mode == "BLEND":
+            spec.blend = True
+            spec.alpha = (c >> 24) / 255.0
+        spec.base_uv = f"UV{slot0 or 0}"
         spec.double_sided = False
+        used = {slot0}
+        if not missing:
+            used |= self._layers(mesh, spec, units)
         for slot in sorted(tex):
-            n = tex[slot]
-            if n == base:
+            if slot in used:
                 continue
-            stem = os.path.splitext(n)[0].lower()
-            img = self.image(n)
+            img = self.image(tex[slot])
             if img is None:
                 continue
-            if self.opts.normal_maps and (stem.endswith("~n") or stem.endswith("~b")) and spec.normal_image is None:
+            stem = os.path.splitext(tex[slot])[0].lower()
+            if self.opts.normal_maps and stem.endswith(("~n", "~b")) and spec.normal_image is None:
                 spec.normal_image = img
+                self._alpha_mode(img, False)
                 continue
-            uv = f"UV{slot}" if f"UV{slot}" in uv_names else (uv_names[0] if uv_names else None)
-            spec.extra_images.append((f"slot {slot}: {n}", img, uv))
-        if lightmapped and self.lightmap is not None and "UV3" in uv_names:
+            # ~a maps say what a surface is made of, for collision and bullet impacts
+            kind = "attribute map, " if stem.endswith("~a") else ""
+            uv = f"UV{slot}" if slot in mesh.uv_sets else "UV0"
+            spec.extra_images.append((f"{kind}slot {slot}: {tex[slot]}", img, uv))
+        if lightmapped:
             spec.lightmap = self.lightmap
             spec.lightmap_uv = "UV3"
+        # What the level's baked light lies on gets no other light, like the water. The shoreline
+        # does in the game (sun and ambient), but it has to match the water and sand around it.
+        spec.unlit = lightmapped or object_tint or (state == _SHORELINE_STATE and self.lightmap is not None)
         mat = bu.build_material(spec)
-        mat["cs_render_state"] = mesh.render_state
+        if spec.unlit and hasattr(mat, "cycles"):
+            mat.cycles.emission_sampling = "NONE"  # not lamps: don't slow Cycles down with them
+        mat["cs_render_state"] = state
+        if mode:
+            mat["cs_blend"] = mode
         mat["cs_textures"] = ", ".join(f"{k}:{v}" for k, v in sorted(tex.items()))
         self.materials[key] = mat
         return mat
 
+    def _layers(self, mesh, spec, units):
+        """Fills in what the mesh's render state lays over the base; returns the slots it used."""
+        tex, state = mesh.textures, mesh.render_state
+        used = set()
+        if state == _DETAIL_STATE and spec.image is not None:
+            near = self.image(tex.get(1))
+            if near is not None:
+                far = self.image(tex.get(2))
+                spec.detail = (near, far, "UV1", units)
+                for img in (spec.image, near, far):
+                    self._alpha_mode(img, False)
+                used |= {1, 2}
+            return used
+        for slot, operation in _LAYERS.get(state, ()):
+            img = self.image(tex.get(slot))
+            if img is None:
+                continue
+            if isinstance(operation, int):
+                operation = _OPERATIONS[min(mesh.color_ops[operation], 3)]
+            self._alpha_mode(img, False)
+            spec.layers.append((operation, img, f"UV{slot}"))
+            if state == _SHORELINE_STATE:
+                spec.alpha_mask = (img, f"UV{slot}")
+            used.add(slot)
+        return used
 
-def build_mesh_data(name, meshes, ctx: Context, lightmapped: bool):
-    """One Blender mesh from a node's mesh records (one material slot per record)."""
+    def environment(self, water: xbox_world.Water):
+        """What water reflects, as two equirectangular images: the colour (the cube map plus its
+        highlights in the specular colour) and the highlights alone (the cube map's alpha), which
+        make the water opaque. (None, None) without the cube map."""
+        e = self.cubes.get(water.environment.lower())
+        if e is None:
+            return None, None
+        stem = os.path.splitext(e.name)[0]
+        tint = "".join(f"{round(255 * min(1.0, max(0.0, c))):02x}" for c in water.specular[:3])
+        baked = []
+
+        def bake():
+            if not baked:
+                w, h = ENVIRONMENT_SIZE
+                # the directions Blender's Environment Texture node shows at each pixel, top row first
+                phi = np.pi * (1.0 - 2.0 * (np.arange(w) + 0.5) / w)
+                theta = np.pi * (0.5 - (np.arange(h) + 0.5) / h)[:, None]
+                d = np.stack([np.cos(phi) * np.cos(theta), np.sin(phi) * np.cos(theta),
+                              np.sin(theta) * np.ones(w)], axis=-1)
+                baked.append(xbox_texture.sample_cube(xbox_texture.parse_cube(e.data(), e.name), d @ C3))
+            return baked[0]
+
+        def load(rgb):
+            out = np.full(rgb.shape[:2] + (4,), 255, dtype=np.uint8)
+            out[..., :3] = np.clip(np.rint(rgb), 0, 255)
+            return out, False
+
+        color = self.images.get(f"{stem} reflection {tint}",
+                                lambda: load(bake()[..., :3] + bake()[..., 3:] * np.asarray(water.specular[:3])))
+        shine = self.images.get(f"{stem} highlights", lambda: load(np.repeat(bake()[..., 3:], 3, axis=-1)))
+        if shine is not None:
+            shine.colorspace_settings.name = "Non-Color"
+        return color, shine
+
+    def water_material(self, mesh: xbox_model.XMesh, water: xbox_world.Water, uv_names):
+        """The game's water shader: the environment reflected in the waves of a normal map, over what
+        is under the water. Opacity goes from the minimum reflection, seen from above, to the maximum
+        at a grazing angle."""
+        frame = water.frames[0] if water.frames else mesh.textures.get(0)
+        key = ("water", frame, water.environment.lower(), water.min_reflection, water.max_reflection, water.specular)
+        mat = self.materials.get(key)
+        if mat is not None:
+            return mat
+        color, shine = self.environment(water)
+        mat = bu.build_reflection_material(f"Water {os.path.splitext(water.environment)[0]}", self.image(frame), uv_names[0],
+                                           color, shine, water.min_reflection, water.max_reflection)
+        mat["cs_render_state"] = mesh.render_state
+        mat["cs_blend"] = "BLEND"
+        mat["cs_textures"] = ", ".join(f"{k}:{v}" for k, v in sorted(mesh.textures.items()))
+        mat["cs_environment"] = water.environment
+        self.materials[key] = mat
+        return mat
+
+
+def build_mesh_data(name, meshes, ctx: Context, lightmapped: bool, object_tint=False, water=None):
+    """One Blender mesh from a node's mesh records (one material slot per record). water: the water
+    record of a water chunk."""
     pos, loops, sizes, pmat = [], [], [], []
-    uv_sets = sorted({k for m in meshes for k in m.uv_sets} | {0})
+    uv_sets = sorted({k for m in meshes for k in _uv_sets(m, lightmapped)})
     uv_names = [f"UV{k}" for k in uv_sets]
     uvs = {k: [] for k in uv_sets}
     normals = []
@@ -197,7 +387,8 @@ def build_mesh_data(name, meshes, ctx: Context, lightmapped: bool):
             uv[:, 1] = 1.0 - uv[:, 1]
             uvs[k].append(uv)
         normals.append((m.normals[corner].astype(np.float64) @ C3.T).astype(np.float32))
-        mats.append(ctx.material(m, lightmapped, uv_names))
+        mats.append(ctx.water_material(m, water, uv_names) if water else
+                    ctx.material(m, lightmapped, object_tint))
         offset += len(p)
     if not pos:
         return None
@@ -483,6 +674,49 @@ def _level_anim_units(anim, units):
     return out
 
 
+def place_props(pkg, world, ctx: Context, parent_col, root, label, report):
+    """The scatter props (trees, rocks, crates): one object per placement and mesh node, all the
+    placements of a prop sharing its meshes."""
+    if not world.placements:
+        return 0
+    col = bu.new_collection(f"{label}_props", parent_col)
+    models = {e.name.lower(): e for e in reversed(_models_in(pkg, False))}
+    parts = {}
+    missing = set()
+    count = 0
+    for index, pos, light in world.placements:
+        name = world.props[index]
+        if index not in parts:
+            parts[index] = []
+            e = models.get(f"{name.lower()}.x")
+            try:
+                if e is None:
+                    raise ValueError("not in the package")
+                model = xbox_model.read(e.data(), e.name)
+            except Exception as exc:
+                report(f"  scatter prop {name}: {exc}")
+                missing.add(index)
+                continue
+            placed = {}
+            for n in model.nodes:
+                placed[n.index] = (placed[n.parent.index] if n.parent else Matrix.Identity(4)) @ d3d_matrix(n.matrix)
+                if n.meshes and not _COLLISION.match(n.name or ""):
+                    me = build_mesh_data(f"{label}:{name}", n.meshes, ctx, False, object_tint=ctx.opts.lightmaps)
+                    parts[index].append((me, placed[n.index]))
+        if index in missing:
+            continue
+        at = Matrix.Translation((pos[0], pos[2], pos[1]))
+        tint = bu.srgb_to_linear(light)  # the terrain's lightmap value there, doubled: a display value
+        for me, m in parts[index]:
+            obj = bu.new_object(name, me, col, root)
+            obj.matrix_basis = at @ m
+            obj.color = (tint, tint, tint, 1.0)
+            obj["cs_model"] = f"{name}.x"
+            ctx.stats["objects"] += 1
+        count += 1
+    return count
+
+
 def import_level(pkg, ctx: Context, parent_col, report):
     t0 = time.time()
     label = os.path.splitext(os.path.basename(pkg.name))[0]
@@ -493,7 +727,7 @@ def import_level(pkg, ctx: Context, parent_col, report):
             if k.endswith("$lmap.tga") and e.package is pkg:
                 ctx.lightmap = ctx.image(e.name)
                 break
-    # placed unit instances (static ones are lightmapped): their root matrix is the world placement
+    # placed unit instances: their root matrix is the world placement
     units_col = bu.new_collection(f"{label}_units", col)
     n_units = 0
     objs_by_model = {}
@@ -510,28 +744,31 @@ def import_level(pkg, ctx: Context, parent_col, report):
         if damage_model and ctx.opts.damage_states == "HIDDEN":
             target = ctx.aux_collection("Damage", units_col)
         r, objs, _ = build_model(model, ctx, target, root, label=e.instance_name,
-                                 lightmapped=bool(model.flags & xbox_model.MODEL_STATIC), in_damage=damage_model)
+                                 lightmapped=True, in_damage=damage_model)
         r["cs_model"] = e.base_name
         objs_by_model[e.instance_name] = (objs, {n.name for n in model.nodes})
         n_units += 1
     # terrain and water chunks of the world section (world-space vertices)
     world_col = bu.new_collection(f"{label}_world", col)
     groups = {}
-    for i, (name, mesh) in enumerate(xbox_package.world_meshes(pkg)):
-        groups.setdefault(name, []).append(mesh)
+    try:
+        world = xbox_world.read(pkg)
+    except Exception as exc:
+        report(f"  world section: {exc}")
+        world = xbox_world.World()
+    for i, (name, mesh) in enumerate(world.chunks):
+        groups.setdefault(name, []).append((mesh, world.water.get(i)))
     n_chunks = 0
     for name, meshes in groups.items():
         sub = bu.new_collection(f"{label}_{name}", world_col)
-        for i, m in enumerate(meshes):
-            me = build_mesh_data(f"{label}:{name}{i:03d}", [m], ctx, True)
+        for i, (m, water) in enumerate(meshes):
+            me = build_mesh_data(f"{label}:{name}{i:03d}", [m], ctx, True, water=water)
             if me is None:
                 continue
             bu.new_object(f"{name}{i:03d}", me, sub, root)
             ctx.stats["objects"] += 1
             n_chunks += 1
-    props = pkg.world_props()
-    if props:
-        col["cs_scatter_props"] = ", ".join(props)
+    n_props = place_props(pkg, world, ctx, col, root, label, report)
     # level animations (doors, turrets, falling buildings...) onto the units they belong to
     n_anim = 0
     if ctx.opts.animations:
@@ -543,7 +780,7 @@ def import_level(pkg, ctx: Context, parent_col, report):
             for objs in _level_anim_units(anim, objs_by_model):
                 n_anim += apply_animation(anim, objs, ctx.opts)
     ctx.lightmap = None
-    report(f"Crimson Skies Xbox level {label}: {n_units} units, {n_chunks} terrain/water chunks, "
+    report(f"Crimson Skies Xbox level {label}: {n_units} units, {n_chunks} terrain/water chunks, {n_props} props, "
            f"{n_anim} animation tracks{ctx.summary()}, {len(ctx.images.images)} textures "
            f"in {time.time() - t0:.1f}s")
     return col

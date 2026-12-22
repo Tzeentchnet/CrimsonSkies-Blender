@@ -130,7 +130,8 @@ def make_image(name: str, rgba: np.ndarray, has_alpha: bool, pack=True, save_dir
 class MaterialSpec:
     __slots__ = ("name", "image", "color", "alpha", "use_alpha", "blend", "double_sided",
                  "vertex_colors", "unlit", "extra_images", "uv_scroll", "normal_image", "base_uv",
-                 "lightmap", "lightmap_uv")
+                 "lightmap", "lightmap_uv", "additive", "object_tint", "display_math", "layers", "detail",
+                 "alpha_mask")
 
     def __init__(self, name):
         self.name = name
@@ -146,8 +147,18 @@ class MaterialSpec:
         self.uv_scroll = None
         self.normal_image = None
         self.base_uv = None  # UV map name for the base texture (None = the active one)
-        self.lightmap = None  # image multiplied in at 2x (Xbox lightmaps)
+        self.lightmap = None  # image multiplied in at 2x (needs display_math)
         self.lightmap_uv = None
+        self.additive = False  # added to what is behind it (glows, neon signs)
+        # multiply in the object's own colour, Object Properties > Viewport Display (needs display_math)
+        self.object_tint = False
+        # Xbox: color is a display (sRGB) value, and the layers are combined in display space as the
+        # game's texture stages do, not in Blender's linear space
+        self.display_math = False
+        self.layers = []  # (operation, image, uv_map) over the base: MODULATE, MODULATE2X, ADD, ALPHA, or
+        #                   ADD_LAST: added on top of the lightmap
+        self.detail = None  # (image where the base's alpha is 1, image where it is 0, uv_map, units per texel)
+        self.alpha_mask = None  # (image, uv_map): opacity x 2 x this image's alpha
 
 
 def build_material(spec: MaterialSpec):
@@ -158,7 +169,18 @@ def build_material(spec: MaterialSpec):
     nodes.clear()
     out = nodes.new("ShaderNodeOutputMaterial")
     out.location = (700, 0)
-    if spec.unlit:
+    if spec.additive:
+        shader = nodes.new("ShaderNodeEmission")
+        shader.location = (250, -50)
+        color_in, alpha_in = shader.inputs["Color"], None
+        transp = nodes.new("ShaderNodeBsdfTransparent")
+        transp.location = (250, 150)
+        add = nodes.new("ShaderNodeAddShader")
+        add.location = (480, 0)
+        links.new(transp.outputs[0], add.inputs[0])
+        links.new(shader.outputs[0], add.inputs[1])
+        links.new(add.outputs[0], out.inputs["Surface"])
+    elif spec.unlit:
         shader = nodes.new("ShaderNodeEmission")
         color_in, alpha_in = shader.inputs["Color"], None
         mix = nodes.new("ShaderNodeMixShader")
@@ -198,7 +220,12 @@ def build_material(spec: MaterialSpec):
             uvn.uv_map = spec.base_uv
             uvn.location = (-600, 100)
             links.new(uvn.outputs[0], tex.inputs["Vector"])
-    if spec.image is None or spec.color != (1.0, 1.0, 1.0):
+    if spec.display_math:
+        base_rgb = (*(srgb_to_linear(c) for c in spec.color), 1.0)
+        if color_src is None or spec.color != (1.0, 1.0, 1.0) or spec.layers or spec.detail or spec.lightmap \
+                or spec.object_tint:
+            color_src = _display_layers(tree, spec, base_tex)
+    elif spec.image is None or spec.color != (1.0, 1.0, 1.0):
         if color_src is None:
             color_in.default_value = base_rgb
         else:
@@ -217,28 +244,6 @@ def build_material(spec: MaterialSpec):
             links.new(color_src, _sock(mul.inputs, "A_Color"))
         links.new(vc.outputs["Color"], _sock(mul.inputs, "B_Color"))
         color_src = _sock(mul.outputs, "Result_Color")
-    if spec.lightmap is not None:
-        lt = nodes.new("ShaderNodeTexImage")
-        lt.image = spec.lightmap
-        lt.label = "lightmap"
-        lt.location = (-400, -150)
-        if spec.lightmap_uv:
-            uvn = nodes.new("ShaderNodeUVMap")
-            uvn.uv_map = spec.lightmap_uv
-            uvn.location = (-600, -150)
-            links.new(uvn.outputs[0], lt.inputs["Vector"])
-        x2 = nodes.new("ShaderNodeVectorMath")
-        x2.operation = "SCALE"
-        _sock(x2.inputs, "Scale").default_value = 2.0
-        x2.location = (-150, -150)
-        links.new(lt.outputs["Color"], x2.inputs[0])
-        mul = _mix_multiply(nodes, (100, -100))
-        if color_src is None:
-            _sock(mul.inputs, "A_Color").default_value = base_rgb
-        else:
-            links.new(color_src, _sock(mul.inputs, "A_Color"))
-        links.new(x2.outputs["Vector"], _sock(mul.inputs, "B_Color"))
-        color_src = _sock(mul.outputs, "Result_Color")
     if color_src is not None:
         links.new(color_src, color_in)
     if alpha_src is not None and alpha_in is not None:
@@ -248,33 +253,372 @@ def build_material(spec: MaterialSpec):
             m.inputs[1].default_value = spec.alpha
             links.new(alpha_src, m.inputs[0])
             alpha_src = m.outputs[0]
+        if spec.alpha_mask is not None:
+            mask = _image_node(tree, *spec.alpha_mask, "opacity mask", (-400, 400))
+            twice = nodes.new("ShaderNodeMath")
+            twice.operation, twice.location = "MULTIPLY", (-250, 500)
+            twice.inputs[1].default_value = 2.0
+            links.new(mask.outputs["Alpha"], twice.inputs[0])
+            m = nodes.new("ShaderNodeMath")
+            m.operation, m.location, m.use_clamp = "MULTIPLY", (-100, 400), True
+            links.new(alpha_src, m.inputs[0])
+            links.new(twice.outputs[0], m.inputs[1])
+            alpha_src = m.outputs[0]
         links.new(alpha_src, alpha_in)
-    if spec.normal_image is not None and not spec.unlit:
-        nt = nodes.new("ShaderNodeTexImage")
-        nt.image = spec.normal_image
-        nt.image.colorspace_settings.name = "Non-Color"
-        nt.location = (-400, -450)
-        nm = nodes.new("ShaderNodeNormalMap")
-        nm.location = (-100, -450)
-        links.new(nt.outputs["Color"], nm.inputs["Color"])
-        links.new(nm.outputs["Normal"], shader.inputs["Normal"])
-    y = -700
+    if spec.normal_image is not None and not spec.unlit and not spec.additive:
+        spec.normal_image.colorspace_settings.name = "Non-Color"
+        nt = _image_node(tree, spec.normal_image, spec.base_uv, "normal map", (-1000, -450))
+        links.new(_d3d_normal(tree, nt.outputs["Color"], spec.base_uv, (-700, -450)), shader.inputs["Normal"])
+    y = -700 if not spec.display_math else -1600
     for label, img, uvmap in spec.extra_images:
-        t = nodes.new("ShaderNodeTexImage")
-        t.image = img
-        t.label = label
-        t.location = (-700, y)
-        if uvmap:
-            uvn = nodes.new("ShaderNodeUVMap")
-            uvn.uv_map = uvmap
-            uvn.location = (-900, y)
-            links.new(uvn.outputs[0], t.inputs["Vector"])
+        _image_node(tree, img, uvmap, label, (-700, y))
         y -= 280
     if base_tex is not None:
         nodes.active = base_tex  # what Solid/Workbench texture mode displays
-    transparent = (spec.use_alpha and spec.image is not None) or spec.alpha < 1.0
+    transparent = spec.additive or (spec.use_alpha and spec.image is not None) or spec.alpha < 1.0
     if transparent:
-        mat.surface_render_method = "BLENDED" if spec.blend else "DITHERED"
+        mat.surface_render_method = "BLENDED" if spec.blend or spec.additive else "DITHERED"
+    return mat
+
+
+def srgb_to_linear(v: float) -> float:
+    return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+
+def _image_node(tree, image, uv_map, label, location):
+    t = tree.nodes.new("ShaderNodeTexImage")
+    t.image, t.label, t.location = image, label, location
+    if uv_map:
+        uvn = tree.nodes.new("ShaderNodeUVMap")
+        uvn.uv_map, uvn.location = uv_map, (location[0] - 200, location[1])
+        tree.links.new(uvn.outputs[0], t.inputs["Vector"])
+    return t
+
+
+def _d3d_normal(tree, color, uv_map, location):
+    """The normal of a Direct3D normal map: its green points down the image, Blender's up."""
+    nodes, links = tree.nodes, tree.links
+    x, y = location
+    split = nodes.new("ShaderNodeSeparateColor")
+    split.location = (x, y)
+    links.new(color, split.inputs[0])
+    flip = nodes.new("ShaderNodeMath")
+    flip.operation, flip.label, flip.location = "SUBTRACT", "flip green", (x + 180, y - 100)
+    flip.inputs[0].default_value = 1.0
+    links.new(split.outputs[1], flip.inputs[1])
+    join = nodes.new("ShaderNodeCombineColor")
+    join.location = (x + 350, y)
+    links.new(split.outputs[0], join.inputs[0])
+    links.new(flip.outputs[0], join.inputs[1])
+    links.new(split.outputs[2], join.inputs[2])
+    bump = nodes.new("ShaderNodeNormalMap")
+    bump.location = (x + 520, y)
+    if uv_map:
+        bump.uv_map = uv_map
+    links.new(join.outputs[0], bump.inputs["Color"])
+    return bump.outputs["Normal"]
+
+
+# ------------------------------------------- the Xbox game's texture stages, in display space
+
+def _vmath(tree, operation, a, b=None, c=None, x=0):
+    n = tree.nodes.new("ShaderNodeVectorMath")
+    n.operation, n.location = operation, (x, 0)
+    for sock, v in zip(n.inputs, (a, b, c)):
+        if v is None:
+            continue
+        if isinstance(v, (int, float)):
+            sock.default_value = (v, v, v)
+        else:
+            tree.links.new(v, sock)
+    return n.outputs["Vector"]
+
+
+def _power(tree, color, exponent, x):
+    n = tree.nodes.new("ShaderNodeGamma")
+    n.location = (x, 0)
+    n.inputs[1].default_value = exponent
+    tree.links.new(color, n.inputs[0])
+    return n.outputs[0]
+
+
+def _above(tree, value, limit, low, high, x):
+    """Per channel: high where value is above limit, else low."""
+    n = tree.nodes.new("ShaderNodeMix")
+    n.data_type, n.factor_mode, n.clamp_factor, n.location = "VECTOR", "NON_UNIFORM", True, (x + 200, 0)
+    step = _vmath(tree, "MULTIPLY_ADD", value, 1e6, -1e6 * limit, x)
+    tree.links.new(step, _sock(n.inputs, "Factor_Vector"))
+    tree.links.new(low, _sock(n.inputs, "A_Vector"))
+    tree.links.new(high, _sock(n.inputs, "B_Vector"))
+    return _sock(n.outputs, "Result_Vector")
+
+
+def _to_display(tree, c, _):
+    curve = _vmath(tree, "MULTIPLY_ADD", _power(tree, c, 1 / 2.4, 200), 1.055, -0.055, 400)
+    return _above(tree, c, 0.0031308, _vmath(tree, "MULTIPLY", c, 12.92, x=400), curve, 600)
+
+
+def _to_linear(tree, c, _):
+    curve = _power(tree, _vmath(tree, "MULTIPLY_ADD", c, 1 / 1.055, 0.055 / 1.055, 200), 2.4, 400)
+    return _above(tree, c, 0.04045, _vmath(tree, "MULTIPLY", c, 1 / 12.92, x=400), curve, 600)
+
+
+def _modulate2x(tree, a, b):
+    return _vmath(tree, "MINIMUM", _vmath(tree, "MULTIPLY", _vmath(tree, "ADD", a, a, x=200), b, x=400), 1.0, x=600)
+
+
+def _add(tree, a, b):
+    return _vmath(tree, "MINIMUM", _vmath(tree, "ADD", a, b, x=200), 1.0, x=400)
+
+
+_GROUPS = {
+    "CS Linear to Display": (("Color",), _to_display),
+    "CS Display to Linear": (("Color",), _to_linear),
+    "CS Modulate 2x": (("A", "B"), _modulate2x),
+    "CS Add": (("A", "B"), _add),
+}
+
+
+def _new_group(name, inputs, output, output_type):
+    """(group, its input node, the socket of its output node)"""
+    g = bpy.data.node_groups.new(name, "ShaderNodeTree")
+    g["cs_group"] = name
+    for i, kind in inputs:
+        g.interface.new_socket(i, in_out="INPUT", socket_type=kind)
+    g.interface.new_socket(output, in_out="OUTPUT", socket_type=output_type)
+    start, end = g.nodes.new("NodeGroupInput"), g.nodes.new("NodeGroupOutput")
+    end.location = (1100, 0)
+    return g, start, end.inputs[0]
+
+
+def _find_group(name):
+    return next((g for g in bpy.data.node_groups if g.get("cs_group") == name), None)
+
+
+def _use_group(tree, group, inputs, location):
+    n = tree.nodes.new("ShaderNodeGroup")
+    n.node_tree, n.location, n.label = group, location, group.name
+    for sock, v in zip(n.inputs, inputs):
+        if isinstance(v, (int, float)):
+            sock.default_value = v
+        elif isinstance(v, tuple):
+            sock.default_value = v
+        else:
+            tree.links.new(v, sock)
+    return n.outputs[0]
+
+
+def _apply(tree, name, inputs, location):
+    g = _find_group(name)
+    if g is None:
+        sockets, build = _GROUPS[name]
+        g, start, end = _new_group(name, [(i, "NodeSocketVector") for i in sockets], "Color", "NodeSocketVector")
+        args = [start.outputs[i] for i in range(len(sockets))]
+        g.links.new(build(g, args[0], args[1] if len(args) > 1 else None), end)
+    return _use_group(tree, g, inputs, location)
+
+
+# The alpha of every ~da detail map falls off from mip to mip, which fades the detail out with
+# distance. All 512 x 512 on the disc, all with these values (0 from mip 5 on).
+DETAIL_MIP_ALPHA = (1.0, 1.0, 187 / 255, 102 / 255, 51 / 255, 0.0)
+# Pixels a surface one unit away and one unit high fills: 1080 lines at a 50 degree field of view.
+DETAIL_PIXELS = 1158.0
+
+
+def _detail_fade(tree, units_per_texel, location):
+    g = _find_group("CS Detail Fade")
+    if g is None:
+        g, start, end = _new_group("CS Detail Fade", [("Units per Texel", "NodeSocketFloat")], "Fade", "NodeSocketFloat")
+        nodes, links = g.nodes, g.links
+
+        def math(operation, a, b, x):
+            n = nodes.new("ShaderNodeMath")
+            n.operation, n.location = operation, (x, 0)
+            for sock, v in zip(n.inputs, (a, b)):
+                if isinstance(v, (int, float)):
+                    sock.default_value = v
+                else:
+                    links.new(v, sock)
+            return n.outputs[0]
+
+        camera = nodes.new("ShaderNodeCameraData")
+        camera.location = (0, -200)
+        pixels = nodes.new("ShaderNodeValue")
+        pixels.location, pixels.label, pixels.name = (0, -400), "Raise to see detail farther away", "CS Detail Pixels"
+        pixels.outputs[0].default_value = DETAIL_PIXELS
+        texels = math("DIVIDE", camera.outputs["View Distance"], math("MULTIPLY", start.outputs[0], pixels.outputs[0], 200), 400)
+        mip = math("DIVIDE", math("LOGARITHM", math("MAXIMUM", texels, 1.0, 500), 2.0, 600), 8.0, 700)
+        ramp = nodes.new("ShaderNodeValToRGB")
+        ramp.location = (800, 0)
+        stops = ramp.color_ramp.elements
+        while len(stops) < len(DETAIL_MIP_ALPHA):
+            stops.new(1.0)
+        for i, v in enumerate(DETAIL_MIP_ALPHA):
+            stops[i].position, stops[i].color = i / 8.0, (v, v, v, 1.0)
+        links.new(mip, ramp.inputs[0])
+        links.new(ramp.outputs[0], end)
+    return _use_group(tree, g, (units_per_texel,), location)
+
+
+def _display_layers(tree, spec, base_tex):
+    """The colour the game's texture stages make of the base image, the layers and the lightmap, as
+    a linear colour. Each stage works on display values and is cut off at 1, as on the Xbox."""
+    nodes, links = tree.nodes, tree.links
+    y = [-150]
+
+    def texture(image, uv_map, label):
+        t = _image_node(tree, image, uv_map, label, (-700, y[0]))
+        y[0] -= 280
+        return _apply(tree, "CS Linear to Display", (t.outputs["Color"],), (-400, y[0] + 280)), t.outputs["Alpha"]
+
+    def mix(blend, factor, a, b, location):
+        n = _mix_multiply(nodes, location)
+        n.blend_type = blend
+        for sock, v in ((_sock(n.inputs, "Factor_Float"), factor), (_sock(n.inputs, "A_Color"), a), (_sock(n.inputs, "B_Color"), b)):
+            if isinstance(v, (int, float, tuple)):
+                sock.default_value = v
+            else:
+                links.new(v, sock)
+        return _sock(n.outputs, "Result_Color")
+
+    tint = (*spec.color, 1.0) if spec.color != (1.0, 1.0, 1.0) else None
+    if base_tex is None:
+        color = nodes.new("ShaderNodeRGB")
+        color.location = (-400, 100)
+        color.outputs[0].default_value = (*spec.color, 1.0)
+        color, tint = color.outputs[0], None
+    else:
+        color = _apply(tree, "CS Linear to Display", (base_tex.outputs["Color"],), (-100, 100))
+    if tint:
+        color = mix("MULTIPLY", 1.0, color, tint, (50, 100))
+    if spec.detail is not None:
+        near, far, uv_map, units_per_texel = spec.detail
+        near_color, near_alpha = texture(near, uv_map, "detail where the base's alpha is 1")
+        if far is not None:
+            far_color, _a = texture(far, uv_map, "detail where the base's alpha is 0")
+            near_color = mix("MIX", base_tex.outputs["Alpha"], far_color, near_color, (-200, -150))
+        fade = nodes.new("ShaderNodeMath")
+        fade.operation, fade.location = "MULTIPLY", (-200, -450)
+        links.new(near_alpha, fade.inputs[0])
+        links.new(_detail_fade(tree, units_per_texel, (-400, -500)), fade.inputs[1])
+        color = mix("MIX", fade.outputs[0], color, near_color, (50, -100))
+
+    def layer(color, operation, image, uv_map):
+        c, alpha = texture(image, uv_map, operation.lower().replace("_", " "))
+        at = (-150, y[0] + 280)
+        if operation == "ALPHA":
+            return mix("MIX", alpha, color, c, at)
+        if operation == "MODULATE":
+            return mix("MULTIPLY", 1.0, color, c, at)
+        return _apply(tree, "CS Modulate 2x" if operation == "MODULATE2X" else "CS Add", (color, c), at)
+
+    for operation, image, uv_map in spec.layers:
+        if operation != "ADD_LAST":
+            color = layer(color, operation, image, uv_map)
+    if spec.lightmap is not None:
+        light, _a = texture(spec.lightmap, spec.lightmap_uv, "lightmap")
+        color = _apply(tree, "CS Modulate 2x", (color, light), (-150, y[0] + 280))
+    if spec.object_tint:
+        info = nodes.new("ShaderNodeObjectInfo")
+        info.location = (-700, y[0])
+        color = mix("MULTIPLY", 1.0, color, _apply(tree, "CS Linear to Display", (info.outputs["Color"],), (-400, y[0])),
+                    (-150, y[0]))
+        y[0] -= 280
+    for operation, image, uv_map in spec.layers:
+        if operation == "ADD_LAST":
+            color = layer(color, operation, image, uv_map)
+    return _apply(tree, "CS Display to Linear", (color,), (100, -250))
+
+
+def build_reflection_material(name, normal_image, uv_map, environment, highlights, low, high):
+    """An environment reflected in a normal map and laid over what is behind the surface, whatever
+    the lights. Opacity: low + (high - low) * (1 - facing) ^ 4, plus the reflected highlights.
+    environment, highlights: equirectangular images in world space, or None. The normal map is
+    Direct3D's (green points down the image)."""
+    mat = bpy.data.materials.new(name)
+    mat.use_backface_culling = True
+    tree = mat.node_tree
+    nodes, links = tree.nodes, tree.links
+    nodes.clear()
+
+    def math(operation, a, b, location, clamp=False):
+        n = nodes.new("ShaderNodeMath")
+        n.operation, n.use_clamp, n.location = operation, clamp, location
+        for sock, v in zip(n.inputs, (a, b)):
+            if isinstance(v, (int, float)):
+                sock.default_value = v
+            else:
+                links.new(v, sock)
+        return n.outputs[0]
+
+    geometry = nodes.new("ShaderNodeNewGeometry")
+    geometry.location = (-900, -250)
+    normal = geometry.outputs["Normal"]
+    if normal_image is not None:
+        normal_image.colorspace_settings.name = "Non-Color"
+        uvn = nodes.new("ShaderNodeUVMap")
+        uvn.uv_map, uvn.location = uv_map, (-1900, 100)
+        waves = nodes.new("ShaderNodeTexImage")
+        waves.name = waves.label = "CS Normal Map"
+        waves.image, waves.location = normal_image, (-1700, 100)
+        links.new(uvn.outputs[0], waves.inputs["Vector"])
+        normal = _d3d_normal(tree, waves.outputs["Color"], uv_map, (-1400, 100))
+    # Incoming points at the viewer: the reflected ray is its reverse, mirrored
+    away = nodes.new("ShaderNodeVectorMath")
+    away.operation, away.location = "SCALE", (-680, -100)
+    _sock(away.inputs, "Scale").default_value = -1.0
+    links.new(geometry.outputs["Incoming"], away.inputs[0])
+    ray = nodes.new("ShaderNodeVectorMath")
+    ray.operation, ray.location = "REFLECT", (-500, 50)
+    links.new(away.outputs["Vector"], ray.inputs[0])
+    links.new(normal, ray.inputs[1])
+
+    def reflected(image, label, location):
+        t = nodes.new("ShaderNodeTexEnvironment")
+        t.name = t.label = label
+        t.image, t.location = image, location
+        links.new(ray.outputs["Vector"], t.inputs["Vector"])
+        return t.outputs["Color"]
+
+    emission = nodes.new("ShaderNodeEmission")
+    emission.location = (150, 100)
+    if environment is not None:
+        links.new(reflected(environment, "CS Environment", (-280, 200)), emission.inputs["Color"])
+    else:
+        emission.inputs["Color"].default_value = (1.0, 0.0, 1.0, 1.0)  # a missing texture, as elsewhere
+    facing = nodes.new("ShaderNodeVectorMath")
+    facing.operation, facing.location = "DOT_PRODUCT", (-680, -300)
+    links.new(geometry.outputs["Incoming"], facing.inputs[0])
+    links.new(normal, facing.inputs[1])
+    grazing = math("SUBTRACT", 1.0, facing.outputs["Value"], (-500, -300), clamp=True)
+    opacity = math("MULTIPLY", math("POWER", grazing, 4.0, (-340, -300)), high - low, (-180, -300))
+    opacity = math("ADD", opacity, low, (-20, -300), clamp=True)
+    if highlights is not None:
+        opacity = math("ADD", opacity, reflected(highlights, "CS Highlights", (-280, -50)), (150, -200), clamp=True)
+    clear = nodes.new("ShaderNodeBsdfTransparent")
+    clear.location = (150, 200)
+    mix = nodes.new("ShaderNodeMixShader")
+    mix.location = (350, 100)
+    links.new(opacity, mix.inputs[0])
+    links.new(clear.outputs[0], mix.inputs[1])
+    links.new(emission.outputs[0], mix.inputs[2])
+    out = nodes.new("ShaderNodeOutputMaterial")
+    out.location = (550, 100)
+    links.new(mix.outputs[0], out.inputs["Surface"])
+    mat.surface_render_method = "BLENDED"
+    if environment is not None:
+        # Solid view can't reflect, and without an active texture it shows the first image node, the
+        # normal map: give it a swatch of the sky's mean colour
+        px = np.empty(len(environment.pixels), dtype=np.float32)
+        environment.pixels.foreach_get(px)
+        sky = px.reshape(-1, 4)[len(px) // 8:, :3].mean(axis=0)  # the upper half
+        mat.diffuse_color = (*(sky ** 2.2).tolist(), 1.0)
+        rgba = np.full((4, 4, 4), 255, dtype=np.uint8)
+        rgba[..., :3] = np.rint(sky * 255)
+        swatch = nodes.new("ShaderNodeTexImage")
+        swatch.name = swatch.label = "CS Solid View Colour"
+        swatch.image, swatch.location = make_image(f"{name} solid view", rgba, False), (-280, -600)
+        nodes.active = swatch
     return mat
 
 

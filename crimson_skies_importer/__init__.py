@@ -184,7 +184,8 @@ class CS_OT_import_xbox(bpy.types.Operator, ImportHelper, _XboxProps):
         ("TEAM2", "Team 2", "Multiplayer team 2 skin")),
         description="Skin variant for multiplayer aircraft packages (*_MP*.bin)")
     lightmaps: BoolProperty(name="Lightmaps", default=True,
-                            description="Add the level's lightmaps as a second UV texture in level materials")
+                            description="Show levels in their baked light, as the game does: terrain, buildings and props "
+                                        "don't react to lamps. Turn off to light a level yourself")
 
     def execute(self, context):
         from . import xbox_import
@@ -214,18 +215,20 @@ CLASSES = (CS_OT_import_pc_models, CS_OT_import_pc_level, CS_OT_import_xbox, TOP
 
 
 def register():
-    from . import browser, pc_paint, prefs
+    from . import billboards, browser, pc_paint, prefs
     prefs.register()
     for c in CLASSES:
         bpy.utils.register_class(c)
     browser.register()
     pc_paint.register()
+    billboards.register()
     bpy.types.TOPBAR_MT_file_import.append(_menu)
 
 
 def unregister():
-    from . import browser, pc_paint, prefs
+    from . import billboards, browser, pc_paint, prefs
     bpy.types.TOPBAR_MT_file_import.remove(_menu)
+    billboards.unregister()
     pc_paint.unregister()
     browser.unregister()
     for c in reversed(CLASSES):

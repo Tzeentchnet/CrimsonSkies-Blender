@@ -13,7 +13,7 @@ mesh    material, vertices, triangles, strip, bounding tree, skin weights:
         u16 vertex count, vertices x 32 bytes:
             f32 position[3], u32 normal (NORMPACKED3 11:11:10), s16 uv[4][2]
         f32 uv scale[4] (uv = s16 * scale, per set),
-        u8 has tangent frames, [u16 count, count x 48 bytes],
+        u8 has tangent frames, [u16 count, count x {f32[3] along u, along v, normal, 0}],
         u16 index count, u16 indices (triangle list), u16 sort vertex (0xFFFF none),
         u16 strip index count, u16 strip indices (the same triangles as one strip),
         u8 has bounding tree, [u32 nodes, nodes x 16 bytes],
@@ -27,8 +27,6 @@ Coordinates are Direct3D's: left-handed, Y up.
 
 from __future__ import annotations
 
-import struct
-
 import numpy as np
 
 from .binreader import FormatError, Reader
@@ -37,7 +35,8 @@ VERTEX_SIZE = 32
 TEXTURE_SLOTS = 5
 
 TYPE_NORMAL, TYPE_TERRAIN, TYPE_DEFORMABLE = 0, 1, 2
-# model flags
+# model flags (no model on the disc has VISIBLE set, so it can't tell what to hide)
+MODEL_VISIBLE, MODEL_BOUNDBOX_DIRTY, MODEL_TRACE_BOXES_ONLY = 0x001, 0x002, 0x004
 MODEL_CASTS_LMAP_SHADOWS, MODEL_RECVS_LMAP_SHADOWS = 0x008, 0x010
 MODEL_STATIC, MODEL_CASTS_DYN_SHADOW = 0x100, 0x200
 # node flags
@@ -48,12 +47,13 @@ MAT_ALPHA, MAT_ALPHA_TEST, MAT_ZWRITE = 0x01, 0x02, 0x04
 
 class XMesh:
     __slots__ = ("render_state", "diffuse", "flags", "color_ops", "alpha_ops", "textures", "positions",
-                 "normals", "uvs", "indices", "sort_vertex", "weights", "registers", "end", "uv_sets")
+                 "normals", "uvs", "indices", "sort_vertex", "weights", "registers", "end", "uv_sets", "tangents")
 
     def __init__(self):
         self.textures = {}  # slot -> name
         self.weights = None
         self.registers = None
+        self.tangents = None  # (vertices, 3, 3): along u, along v (down the image), normal
 
 
 class XNode:
@@ -115,7 +115,7 @@ def read_mesh(r: Reader, skinned: bool) -> XMesh:
     if r.u8():
         if r.u16() != nv:
             raise FormatError(f"tangent count mismatch at {r.pos}")
-        r.skip(48 * nv)
+        m.tangents = np.frombuffer(r.take(48 * nv, "tangents"), dtype="<f4").reshape(nv, 4, 3)[:, :3].copy()
     ni = r.u16()
     idx = np.asarray(r.u16s(ni), dtype=np.int32)
     if ni % 3 or (ni and idx.max() >= nv):
@@ -135,22 +135,6 @@ def read_mesh(r: Reader, skinned: bool) -> XMesh:
         m.registers = w[:, 3:7].copy()
     m.end = r.pos
     return m
-
-
-def try_read_mesh(data: bytes, offset: int, skinned=False):
-    """A mesh record at offset, or None when the bytes there are not one."""
-    try:
-        r = Reader(data, offset)
-        render_state = r.u32_at(offset)
-        mask = data[offset + 15]
-        if render_state > 512 or mask == 0 or mask >> TEXTURE_SLOTS:
-            return None
-        m = read_mesh(r, skinned)
-        if not all(t.lower().endswith((".tga", ".dds")) for t in m.textures.values()):
-            return None
-        return m
-    except (FormatError, struct.error, ValueError, IndexError):
-        return None
 
 
 def _read_node(r: Reader, model: XModel, skinned: bool, depth=0) -> XNode:

@@ -10,7 +10,9 @@ import time
 import bpy
 import numpy as np
 from mathutils import Matrix, Vector
+from mathutils.bvhtree import BVHTree
 
+from . import billboards
 from . import blender_util as bu
 from .formats import pc_anim, pc_gamez, pc_texture
 
@@ -56,7 +58,38 @@ FLAG_INTERSECT_SURFACE = 0x10
 FLAG_INTERSECT_BBOX = 0x20
 # Invisible helper volumes in the world: fog volumes and Danger Zone paths.
 _HELPERS = re.compile(r"^(fvol\d*|dzpaths?\d*|fogvol\w*)$", re.I)
+# The world's child that holds the sky domes, the sun and the moon.
+_HORIZON = "horizon"
+# How far above the level the camera can go before the sky cuts into it, as a share of its width.
+_SKY_HEADROOM = 0.1
+_SKY_MARGIN = 1.05
 _COCKPIT = re.compile(r"^cockpit\d*$", re.I)
+
+
+def _face_normal(points):
+    """Unit normal of a polygon (Newell's method); +Y for a degenerate one."""
+    p = np.asarray(points, dtype=np.float64)
+    n = np.cross(p, np.roll(p, -1, axis=0)).sum(axis=0)
+    ln = float(np.linalg.norm(n))
+    return tuple(n / ln) if ln > 1e-12 else (0.0, 1.0, 0.0)
+
+
+def _dome_scale(dome, size, steps=48) -> float:
+    """How much larger a dome (a BVH tree around the origin) must be to hold every offset between two
+    points of a box of this size. Those offsets fill a box twice as large, and its surface is enough:
+    what lies nearer in the same direction is inside too."""
+    grid = np.linspace(-1.0, 1.0, steps)
+    worst = 0.0
+    for axis in range(3):
+        for side in (-1.0, 1.0):
+            for a in grid:
+                for b in grid:
+                    p = np.insert(np.array((a, b)), axis, side) * size
+                    ray = Vector(p.tolist())
+                    hit = dome.ray_cast(Vector(), ray.normalized())
+                    if hit[0] is not None and hit[3] > 0.0:  # a dome can be open below
+                        worst = max(worst, ray.length / hit[3])
+    return worst
 
 
 def find_install(path: str) -> str:
@@ -88,11 +121,14 @@ class PcScene:
         self.materials = {}
         self.objects_by_name = {}
         self.node_objects = {}
-        self.stats = {"objects": 0, "meshes": 0, "lods": 0, "damage": 0, "colliders": 0}
+        self.stats = {"objects": 0, "meshes": 0, "lods": 0, "damage": 0, "colliders": 0, "billboards": 0}
         self.root = None
         self.collection = None
         self.aux = {}
         self.bbox_nodes = []  # (node object, base collection) of bounding-box colliders
+        self.facades = {}  # mesh index -> (centre the card was moved from, axis it faces along)
+        self.target = None  # what the billboards turn to, made with the first one
+        self.sky_radius = 0.0  # how far the sky reaches from the camera, once it is anchored
 
     def aux_collection(self, kind: str, base):
         """The LODs / Damage / Collision collection next to an import collection."""
@@ -166,6 +202,9 @@ class PcScene:
         src = self.gz.meshes[index]
         positions = np.asarray(src.vertices, dtype=np.float32).reshape(-1, 3)
         nverts = len(positions)
+        facade = src.model_type == "Facade"
+        if facade and nverts:
+            positions = self._centre_facade(index, src, positions)
         normals = np.asarray(src.normals, dtype=np.float32).reshape(-1, 3) if src.normals else None
         loop_v, sizes, pmat, uvs, cols, lnorm, overlay_uv = [], [], [], [], [], [], []
         mat_slots = {}
@@ -185,7 +224,9 @@ class PcScene:
                 return
             loop_v.extend(vs)
             sizes.append(len(corners))
-            pmat.append(slot_for(poly.material, poly.show_backface))
+            # a card turns to the camera, whichever way its polygons were wound
+            pmat.append(slot_for(poly.material, poly.show_backface or facade))
+            flat = None
             for c in corners:
                 uv = poly.uvs[c] if poly.uvs and c < len(poly.uvs) else (0.0, 0.0)
                 uvs.append((uv[0], 1.0 - uv[1]))
@@ -201,6 +242,11 @@ class PcScene:
                     ni = poly.normals[c]
                     if 0 <= ni < len(normals):
                         n = normals[ni]
+                if n is None and normals is not None:
+                    # polygons without normals are flat shaded, next to smooth ones in the same mesh
+                    if flat is None:
+                        flat = _face_normal(positions[vs])
+                    n = flat
                 lnorm.append(n)
 
         has_overlay = False
@@ -217,7 +263,7 @@ class PcScene:
                 emit(poly, range(n))
         name = f"{self.label}_mesh{index:04d}"
         loop_normals = None
-        if self.opts.import_normals and lnorm and all(n is not None for n in lnorm):
+        if self.opts.import_normals and lnorm and normals is not None:
             loop_normals = np.asarray(lnorm, dtype=np.float32)
         uv_layers = {"UVMap": uvs}
         if has_overlay:
@@ -230,6 +276,43 @@ class PcScene:
         self.mesh_cache[index] = me
         self.stats["meshes"] += 1
         return me
+
+    # -- billboards ----------------------------------------------------------
+    def _centre_facade(self, index: int, src, positions):
+        """A card turns about its own centre, not its node's origin: a tree built off to one side
+        would swing around otherwise. Returns the vertices about that centre (an upright card
+        keeps its height) and notes the centre and the axis to turn to the camera."""
+        if src.facade_mode not in ("SphericalY", "CylindricalY"):
+            return positions
+        lo, hi = positions.min(axis=0), positions.max(axis=0)
+        centre = (lo + hi) / 2
+        if src.facade_mode == "CylindricalY":
+            centre[1] = 0.0
+        if np.abs(centre).max() <= 0.01 * (hi - lo).max():
+            centre[:] = 0.0
+        # the game turns +Z to the eye; the few cards built across that axis would be edge-on
+        n = _face_normal(positions[src.polygons[0].verts]) if src.polygons else (0.0, 0.0, 1.0)
+        axis = "TRACK_Z"
+        if abs(n[0]) > 0.9:
+            axis = "TRACK_X" if n[0] > 0 else "TRACK_NEGATIVE_X"
+        self.facades[index] = (centre, axis)
+        return positions - centre
+
+    def _place_facade(self, mesh_index: int, name: str, data, collection, parent):
+        """The object(s) of a billboard node: the card itself, or an empty holding the card at its
+        centre when that is not the node's origin. Returns (node object, card)."""
+        centre, axis = self.facades[mesh_index]
+        if centre.any():
+            obj = bu.new_empty(name, collection, parent, size=0.25)
+            card = bu.new_object(f"{name}_card", data, collection, obj)
+            card.location = centre
+        else:
+            obj = card = bu.new_object(name, data, collection, parent)
+        if self.target is None:
+            self.target = billboards.make_target(f"{self.label}_billboard_target", self.collection)
+        billboards.track(card, self.target, self.gz.meshes[mesh_index].facade_mode, axis)
+        self.stats["billboards"] += 1
+        return obj, card
 
     # -- nodes ---------------------------------------------------------------
     @staticmethod
@@ -263,8 +346,11 @@ class PcScene:
             if self.opts.damage_states == "HIDDEN":
                 collection = self.aux_collection("Damage", base)
         data = self.mesh(node.mesh) if node.mesh >= 0 else None
+        card = None
         if data is None:
             obj = bu.new_empty(node.name or f"node{index}", collection, parent, size=0.25)
+        elif node.mesh in self.facades:
+            obj, card = self._place_facade(node.mesh, node.name or f"node{index}", data, collection, parent)
         else:
             obj = bu.new_object(node.name or f"node{index}", data, collection, parent)
         if node.matrix is not None:
@@ -289,6 +375,8 @@ class PcScene:
                 self.bbox_nodes.append((obj, base))
         if hidden:
             bu.hide(obj, True)  # Blender does not hide children with their parent
+            if card is not None:
+                bu.hide(card, True)
         if _HELPERS.match(node.name or "") or (parent is not None and parent.get("cs_helper")):
             obj["cs_helper"] = True
             obj.display_type = "WIRE"
@@ -308,6 +396,38 @@ class PcScene:
         for c in node.children:
             self.build_node(c, collection, obj, depth + 1, visited, hidden, base, in_damage)
         return obj
+
+    def anchor_sky(self):
+        """The game keeps the horizon node centred on the camera, so nothing in the level ever
+        reaches the sky. Left at the world's origin, the domes cut through the clouds. This centres
+        it on the scene's camera, and scales it up until the whole level fits inside from any camera
+        position in or a little above it: seen from its centre, the sky looks the same at any size."""
+        sky = next((o for o in self.objects_by_name.get(_HORIZON, []) if any(
+            self.gz.nodes[p].kind == "World" for p in self.gz.nodes[o["cs_node_index"]].parents)), None)
+        if sky is None:
+            return
+        bpy.context.view_layer.update()
+        in_sky = set(sky.children_recursive)
+        centre = sky.matrix_world.translation
+        lo, hi = np.full(3, np.inf), np.full(3, -np.inf)
+        verts, polys = [], []
+        for o in self.collection.all_objects:
+            # (Blender does not evaluate hidden objects, so those have no world matrix to go by)
+            if o.type != "MESH" or o.get("cs_helper") or not o.data.vertices or not o.visible_get():
+                continue
+            if o not in in_sky:
+                box = np.asarray([o.matrix_world @ Vector(c) for c in o.bound_box])
+                lo, hi = np.minimum(lo, box.min(axis=0)), np.maximum(hi, box.max(axis=0))
+            elif o.data.get("cs_model_type") == "Default":  # the domes; the sun and moon are cards
+                base = len(verts)
+                verts += [o.matrix_world @ v.co - centre for v in o.data.vertices]
+                polys += [[base + v for v in p.vertices] for p in o.data.polygons]
+        if polys and np.isfinite(lo).all():
+            hi[2] += _SKY_HEADROOM * (hi - lo).max()
+            scale = max(1.0, _SKY_MARGIN * _dome_scale(BVHTree.FromPolygons(verts, polys), hi - lo))
+            sky.scale = (scale,) * 3
+            self.sky_radius = scale * max(v.length for v in verts)
+        billboards.anchor_sky(sky)
 
     def build_colliders(self):
         """A wireframe box over each bounding-box collider node's meshes, in the Collision
@@ -369,7 +489,7 @@ def _wanted_roots(gz, opts: PcOptions):
 
 def _summary(scene: PcScene):
     s = scene.stats
-    extra = [f"{s[k]} {k}" for k in ("lods", "damage", "colliders") if s[k]]
+    extra = [f"{s[k]} {k}" for k in ("lods", "damage", "colliders", "billboards") if s[k]]
     return (", " + ", ".join(extra)) if extra else ""
 
 
@@ -464,6 +584,8 @@ def import_level(path: str, opts: PcOptions, report=print, label=None):
         if idx in visited:
             continue
         scene.build_node(idx, col, root, 0, visited)
+    if opts.node_indices is None:
+        scene.anchor_sky()
     scene.build_colliders()
     if opts.animations and install:
         _apply_animations(scene, install, chapter, opts, report)
@@ -527,7 +649,7 @@ def _apply_animations(scene: PcScene, install, chapter, opts: PcOptions, report)
                 cam = bpy.data.cameras.new(script.name)
                 cam.lens_unit = "FOV"
                 cam.angle = 1.2
-                cam.clip_end = 20000.0
+                cam.clip_end = max(20000.0, 1.1 * scene.sky_radius)  # the sky is centred on it
                 cam_obj = bu.new_object(script.name, cam, scene.collection, scene.root)
                 targets = [cam_obj]
             if not targets:
