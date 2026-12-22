@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "crimson_skies_importer"
-version = "1.3.0"
+version = "1.4.0"
 name = "Crimson Skies Importer"
 tagline = "Import Crimson Skies PC and Xbox models, levels and animations"
 maintainer = "CrimsonSkies-Blender"
