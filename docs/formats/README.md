@@ -29,6 +29,7 @@ Xbox model and texture pages and supplied corrections, flag names and format nam
 | Compiled model (`.x`, package entry type 1) | Inside packages | [xbox-model.md](xbox-model.md) |
 | Texture (package entry type 2) | Inside packages | [xbox-texture.md](xbox-texture.md) |
 | Animation (`.anm`, package entry type 4) | Inside packages | [xbox-anm.md](xbox-anm.md) |
+| Cinematic (`.cin`, package entry type 5) | Inside packages | [xbox-cin.md](xbox-cin.md) |
 
 ## Conventions used on these pages
 

@@ -61,6 +61,7 @@ subpanel.
 | Import Collisions | Off | Xbox: the `collide_N` cards and `boundbox` nodes go into a `<model> Collision` collection, as wireframe and hidden from renders. PC has no separate collision meshes: each object gets a `cs_collision` property (`surface`, `bbox` or `none`, from the node's flags), and every bounding-box collider gets a wireframe box. |
 | Damage States | Off | **Off**: damage panels, damage-state subtrees, destroyed pieces and debris or wreck models are left out. **On**: they are imported in place and visible. **Hidden**: they go into their own `<model> Damage` collection, with its visibility off. |
 | Animations, Pack Images | On | As in the File menu importers. |
+| Cinematics | Off | Xbox levels: the level's story scenes (`.cin`), one after another on the timeline. |
 | Livery / Team Skin | Fortune Hunters / No Team | The PC livery painted at import, and the Xbox multiplayer skin. |
 
 Damage states are the PC aircraft's `pdp*`/`pcdp*` panels, `player_damage_on/off`, `destroyed`
@@ -163,7 +164,8 @@ What is imported:
   maps) are added as image nodes, unconnected, on their own UV maps.
 - **Skinned models** (characters, parachutes and a few others): an armature built over the node
   tree, with vertex groups from the per-node joint tables.
-- **Animations** (`.anm`): keyed onto objects, or onto pose bones for skinned models, at 30 fps.
+- **Animations** (`.anm`): keyed onto objects, or onto pose bones for skinned models. They play at the
+  game's 15 frames a second, in a scene of 30 fps by default.
 - **Levels**: each placed unit (`model.x|UnitName`) carries its own placement. The terrain and
   water chunks and the scatter props (palm trees, cacti, rocks, crates) come from the world
   section. The props go into a `<level>_props` collection and share their meshes.
@@ -175,6 +177,10 @@ What is imported:
   names such as `pCube1` don't count). A `Model_Root` track is a world placement and goes to the
   unit placed where it starts (Final_Boss's `Beacon_Falling` and `Talon_Falling`). Units the
   game places by script (boss segments, explosion effects) sit at the origin.
+- **Cinematics** (`.cin`), with the **Cinematics** option of a level import (off by default): the level's
+  story scenes, one after another on the timeline. Cameras and units are animated, the cuts are timeline
+  markers, and each scene's sounds and effects are listed in a text. Outside the scenes the level is as
+  it is without the option.
 - **Textures**: DXT1/3/5, swizzled 32-bit, R5G6B5 and A4R4G4B4, linear R5G6B5 attribute maps,
   signed bump maps, and the P8 lightmap atlases.
 - **Water**: the game's water shader, rebuilt from nodes. The level's environment cube map is
@@ -194,7 +200,8 @@ the disc and checked against all of it, and the model and texture layouts also a
 code in the game's `default.xbe`. Every one of the 6,734 models, 674 animations and
 17,160 textures parses to its exact end, and so does every level's world section, with the mesh
 count its header declares. The layouts are written up in the docstrings of
-`formats/xbox_package.py`, `xbox_world.py`, `xbox_model.py`, `xbox_anim.py` and `xbox_texture.py`.
+`formats/xbox_package.py`, `xbox_world.py`, `xbox_model.py`, `xbox_anim.py`,
+`xbox_cin.py` and `xbox_texture.py`.
 In brief:
 
 - **Package `.bin`**: a header, either `{?, count}` for aircraft or `{?, 150, count, world mesh
@@ -209,14 +216,19 @@ In brief:
   a u16 triangle list, a sort vertex, the same triangles as a strip, a bounding tree, and, in type 2
   (skinned) files only, skin weights. Those files end with one joint table per node. Coordinates are
   left-handed D3D. The triangle order is the back face relative to the stored normals.
-- **`.anm`**: tracks of `{frame, pos, scale, shear, quat xyzw}` keys addressed by node name.
+- **`.anm`**: tracks of `{frame, pos, scale, shear, quat xyzw}` keys addressed by node name, at 15 frames a
+  second.
+- **`.cin`**: a set of `.anm` that play together, one per unit or camera.
+  See [xbox-cin.md](docs/formats/xbox-cin.md).
 
 ## Limitations
 
 A fuller list, with the reasons and the code responsible, is in [docs/limitations.md](docs/limitations.md).
+Planned work is in [docs/backlog.md](docs/backlog.md).
 
-- Xbox: `.cin` cinematics, sounds and the world section's paths are not imported. Cube maps are used
-  for water only, and water doesn't move.
+- Xbox: sounds and the world section's paths are not imported. Of the `.cin` cinematics, a level's story
+  scenes are, without their sounds and effects. Cube maps are used for water only, and water doesn't
+  move.
 - Xbox materials reproduce the game's texture layers, lightmaps and water, but not its reflections on
   metal and glass, nor its damage textures. A level's own sun and ambient light are not imported.
 - PC: only the compiled SI-script animations are imported. Reader-driven motion (propeller spins,
@@ -239,7 +251,7 @@ example `blender -b --factory-startup --python tests/blender_test.py -- pc_level
 `tests/skin_test.py` poses every skinned Xbox model at random and compares it with the game's own
 skinning formula.
 `tests/scene_test.py` checks the Xbox world sections, scatter props, texture layers, lightmaps, normal
-maps, transparency and water and the PC billboards and normals against the game files. Its cases are independent, so they can run at the
+maps, transparency, water, animations and cinematics and the PC billboards and normals against the game files. Its cases are independent, so they can run at the
 same time. `CS_TEST_OUT` sets its output folder.
 `tests/browser_test.py` drives the sidebar browser headless: scan, search, every LOD, collision
 and damage setting, the livery panel following the imported aircraft, and settings and cache

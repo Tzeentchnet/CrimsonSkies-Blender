@@ -10,7 +10,7 @@ named node.
 ## Layout
 
 ```
-u8             0              (any other value is rejected)
+u8             0              (any other value is rejected; 1 is used inside cinematics)
 u32            frame count
 lstr           animation name
 u32            track count
@@ -31,14 +31,15 @@ key[count]     56 bytes each
 
 | Offset | Type | Field |
 |---|---|---|
-| 0 | u32 | Frame number |
+| 0 | i32 | Frame number. The first can be −1: the pose just before the start |
 | 4 | f32[3] | Position |
 | 16 | f32[3] | Scale |
 | 28 | f32[3] | Shear |
 | 40 | f32[4] | Rotation quaternion `x, y, z, w` |
 
-The keys are the node's **local** transform, in the model's Direct3D frame. The rate is 30
-frames per second.
+The keys are the node's **local** transform, in the model's Direct3D frame. The rate is 15
+frames per second: the animation clock in `default.xbe` multiplies the time by 15, and players of the game
+confirm the speed. The game interpolates between keys.
 
 ### Command
 
@@ -58,7 +59,7 @@ but does not apply them.
 | Scale | `(sx, sy, sz) → (sx, sz, sy)` |
 | Rotation | D3D `(x, y, z, w)` → Blender `(w, −x, −z, −y)` |
 | Shear | Dropped |
-| Frame | Blender frame `= stored frame + 1` |
+| Frame | Blender frame `= stored frame × scene rate / 15 + 1`, at 30 fps by default: every second frame |
 
 On plain objects, every key becomes a linear keyframe. On skinned models, the track is applied
 to the pose bone of the same name. Each key is converted to the bone's rest space

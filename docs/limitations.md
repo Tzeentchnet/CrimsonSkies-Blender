@@ -1,6 +1,6 @@
 # Limitations
 
-This page lists what the importer (version 1.3.0) does not do, does only approximately, or
+This page lists what the importer (version 1.4.0) does not do, does only approximately, or
 decides by heuristic. The README has a short summary. This page gives the detail and points to
 the code responsible, so that each item can be checked or picked up as work.
 
@@ -164,7 +164,7 @@ were tuned against the shipped data, but they are not definitive:
 | Entry type | Content | Status |
 |---|---|---|
 | 3 | Cube maps | Used for water reflections only |
-| 5 | `.cin` cinematics | Not imported |
+| 5 | `.cin` cinematics | A level's story scenes, with the *Cinematics* option. See [below](#cinematics) |
 | 6 | Sounds | Not imported |
 | 7 | Light / device states | Not imported |
 
@@ -190,10 +190,22 @@ were tuned against the shipped data, but they are not definitive:
   baked light, as emission. Turn *Lightmaps* off to light a level yourself.
 - **The level's own sun and ambient light are not imported.** They are in the scene databases
   (`data.zip/ca/res/*.sdb`). Units that the game lights with them (aircraft, zeppelins, vehicles) need
-  lamps in Blender.
+  lamps in Blender. An option to import them is in the [backlog](backlog.md).
 - **Shorelines are drawn at full brightness.** The game lights them with its sun.
 - **Colours match the game with the *Standard* view transform.** Blender's default, AgX, shows them
   paler.
+
+### Cinematics
+
+- **Only story scenes are imported.** Landings, take-offs, gun mounts and stunts are played wherever the
+  player is, so they have no place of their own in the level.
+- **13 story scenes are left out**, and named in the import log: eight have no camera, and five are relative to
+  a unit that the file doesn't name (see [xbox-cin.md](formats/xbox-cin.md#what-the-importer-does-with-a-levels-cinematics)).
+- **Units that the mission spawns are empties**, for example enemy aircraft and Betty's plane. The boss of
+  `AX_Boss` stays where the level has it: its movement is one of the scenes without a camera.
+- **The player's aircraft is always the Devastator**, and an empty when the source is a single `.bin`.
+- **Sounds, effects, fades, camera shake and animations started by a command are not reproduced.** They
+  are listed in a text for each scene.
 
 ### Materials
 

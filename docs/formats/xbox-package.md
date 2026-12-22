@@ -49,7 +49,7 @@ checks the chunks it reads against it.
 | 2 | Texture (`.tga` / `.dds` names) | Yes | [xbox-texture.md](xbox-texture.md) |
 | 3 | Cube map (`.dds`) | For water | [xbox-texture.md](xbox-texture.md#cube-maps-entry-type-3) |
 | 4 | `.anm` animation | Yes | [xbox-anm.md](xbox-anm.md) |
-| 5 | `.cin` cinematic | No | — |
+| 5 | `.cin` cinematic | Story scenes, as an option | [xbox-cin.md](xbox-cin.md) |
 | 6 | Sound | No | — |
 | 7 | Light / device state | No | — |
 
