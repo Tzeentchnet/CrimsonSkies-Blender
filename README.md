@@ -157,18 +157,18 @@ What is imported:
   materials. The base texture drives the colour, and `~n` maps are wired in as normal maps. The
   other slots (damage overlays, `~a` masks, detail maps) are added as image nodes, unconnected,
   on their own UV maps.
-- **Skinned models** (the parachutes): an armature built over the node tree, with vertex groups
-  from the per-mesh joint tables.
+- **Skinned models** (characters, parachutes and a few others): an armature built over the node
+  tree, with vertex groups from the per-node joint tables.
 - **Animations** (`.anm`): keyed onto objects, or onto pose bones for skinned models, at 30 fps.
-- **Levels**: each lightmapped unit instance (`model.x|UnitName`) carries its own placement. The
+- **Levels**: each placed unit (`model.x|UnitName`) carries its own placement. The
   terrain and water chunks come from the world section. Lightmaps are multiplied in at 2x on `UV3`.
   A level package carries every animation its mission may play, so each one is keyed only onto
   the units it was made for: the ones holding most of its distinctive node names (Maya default
   names such as `pCube1` don't count). A `Model_Root` track is a world placement and goes to the
   unit placed where it starts (Final_Boss's `Beacon_Falling` and `Talon_Falling`). Units the
   game places by script (boss segments, explosion effects) sit at the origin.
-- **Textures**: DXT1/3/5, swizzled 32-bit and R5G6B5, linear 16-bit masks, and the P8 lightmap
-  atlases.
+- **Textures**: DXT1/3/5, swizzled 32-bit, R5G6B5 and A4R4G4B4, linear R5G6B5 masks, signed bump
+  maps, and the P8 lightmap atlases.
 
 ## Formats
 
@@ -178,8 +178,9 @@ The PC readers are ports of the CSVM project's C# readers. Its format documentat
 `CrimsonSkies-csvm/docs/formats`.
 
 The Xbox recomp publishes no asset formats, so the Xbox layouts here were reverse-engineered from
-the disc and checked against all of it. Every one of the 6,734 models, 674 animations and
-17,158 textures parses to its exact end, and every level's world section yields its declared
+the disc and checked against all of it, and the model and texture layouts also against the loading
+code in the game's `default.xbe`. Every one of the 6,734 models, 674 animations and
+17,160 textures parses to its exact end, and every level's world section yields its declared
 mesh count except `mp_CH1` (see Limitations). The layouts are written up in the docstrings of
 `formats/xbox_package.py`, `xbox_model.py`, `xbox_anim.py` and `xbox_texture.py`. In brief:
 
@@ -187,13 +188,14 @@ mesh count except `mp_CH1` (see Limitations). The layouts are written up in the 
   count}` for levels. Then `count` entries of `{u32 type, u32 name length, name, u32 size, data}`.
   Types: 1 model, 2 texture, 3 cube map, 4 `.anm`, 5 `.cin`, 6 sound, 7 light. Levels then
   have a world section.
-- **Model**: `{version, bounds, flags}`, then a recursive node tree. Each node is
-  `{name, 4x3 matrix, bounds, kind, meshes, children}`. Each mesh has a shader id, an ARGB colour,
-  a texture-slot mask with one name per set bit, 32-byte vertices
-  (`pos f32x3, NORMPACKED3 normal, 4 x s16x2 UV`), a per-set UV scale, optional tangent frames,
-  a u16 triangle list, a strip/remap list, a bounding tree, and, in version 2 files only, skin
-  weights. Coordinates are left-handed D3D. The triangle order is the back face relative to the
-  stored normals.
+- **Model**: `{type, bounds, flags}`, then a recursive node tree. Each node is
+  `{name, 4x3 matrix, bounds, flags, meshes, children}`. Each mesh has a render state, an ARGB
+  colour, material flags, colour and alpha ops, a texture-slot mask with one name per set bit,
+  32-byte vertices (`pos f32x3, NORMPACKED3 normal, 4 x s16x2 UV`), a per-set UV scale, optional
+  tangent frames,
+  a u16 triangle list, a sort vertex, the same triangles as a strip, a bounding tree, and, in type 2
+  (skinned) files only, skin weights. Those files end with one joint table per node. Coordinates are
+  left-handed D3D. The triangle order is the back face relative to the stored normals.
 - **`.anm`**: tracks of `{frame, pos, scale, shear, quat xyzw}` keys addressed by node name.
 
 ## Limitations
@@ -212,11 +214,21 @@ A fuller list, with the reasons and the code responsible, is in [docs/limitation
   orientation; their mode is stored in the mesh's `cs_facade_mode` property. Overlay material
   passes are kept only as a second UV map called `Overlay`.
 
+## Credits
+
+- **meowsandstuff**: feedback on the Xbox format pages and information about the original formats,
+  covering the model types, material layout, model, node and texture flags, sort vertex and strip
+  indices, per-node joint tables, and texture format list.
+- The **CSVM** project: the PC format documentation and the C# readers that the PC side is ported
+  from.
+
 ## Tests
 
 `tests/blender_test.py` imports one case headless, saves a .blend and renders a preview, for
 example `blender -b --factory-startup --python tests/blender_test.py -- pc_level_c1`.
 `tests/operator_test.py` runs every import operator end to end.
+`tests/skin_test.py` poses every skinned Xbox model at random and compares it with the game's own
+skinning formula.
 `tests/browser_test.py` drives the sidebar browser headless: scan, search, every LOD, collision
 and damage setting, the livery panel following the imported aircraft, and settings and cache
 surviving a reset. Set `BLENDER_USER_CONFIG` to a test folder first, so its settings and cache

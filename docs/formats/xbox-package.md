@@ -61,8 +61,8 @@ stricter: the first entry must have a type of 1–7 and a name length under 256.
 
 - A model's name is its file name, such as `parachute.x`.
 - A **placed unit** in a level is `model.x|UnitName`. The part after the `|` is the instance
-  name. In these entries the root node's matrix is the unit's world placement, and the model's
-  flags carry `0x100` (lightmapped).
+  name. In these entries the root node's matrix is the unit's world placement. Most of them have
+  the static model flag (`0x100`), which is what the importer goes by to apply the lightmap.
 - Texture names carry suffixes that the importer uses to decide what each slot does:
 
 | Suffix | Meaning (inferred) |
@@ -103,7 +103,7 @@ Because the wrappers are undecoded, the importer finds the meshes by searching f
    followed by printable text ending in `.tga` or `.dds` and a NUL.
 2. Back up 16 bytes from the anchor, which is where a mesh record whose first texture name sits
    there would begin. Try to parse a full mesh record at that point. The candidate must have a
-   shader value ≤ 512, a texture mask of 1–`0x7F`, every texture name ending in `.tga` or
+   render state ≤ 512, a texture mask of 1–`0x1F`, every texture name ending in `.tga` or
    `.dds`, and a vertex, index and bounding-tree layout that parses.
 3. Take the chunk's name from the last `lstr`-shaped short string in the 160 bytes before the
    record, and continue searching after the record's end.

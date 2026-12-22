@@ -4,19 +4,35 @@ Parser: [`formats/xbox_model.py`](../../crimson_skies_importer/formats/xbox_mode
 builder: [`xbox_import.py`](../../crimson_skies_importer/xbox_import.py).
 
 These are the game's compiled models. They are **not** DirectX text or binary `.x` files,
-despite the extension. The layout was reverse-engineered from the disc, and all 6,734 models
-parse to their exact last byte (version 0 files), or to the end of their joint tables
-(version 2).
+despite the extension. The layout was checked against all 6,734 models on the disc, which parse to
+their exact last byte, and against the loading code in the game's `default.xbe`.
+
+Names marked † come from meowsandstuff's account of the original source. The bits exist and the
+shipped data fits the names, but neither the disc nor the executable spells them out.
 
 ## Layout
 
 ```
-u32        version            0 = rigid, 2 = skinned
+u32        model type         0 = normal, 1 = terrain †, 2 = deformable (skinned)
 f32[6]     bounds
-u32        flags              0x100 = lightmapped unit instance
+u32        model flags
 node       root node (recursive)
-[version 2 only: padding, then joint tables to end of file]
+[type 2 only: joint tables, one per node, to end of file]
 ```
+
+Type 1 is used by 18 entries, all landscape pieces (volcanoes, mesas, a tunnel, pillars, surf).
+Their layout is the same as type 0.
+
+| Model flag | Meaning |
+|---|---|
+| `0x002` | Unknown. Set on 2,283 models, including every deformable one |
+| `0x004` | Unknown. Set on every deformable model and on no other |
+| `0x008` | Casts lightmap shadows † |
+| `0x010` | Receives lightmap shadows † |
+| `0x100` | Static †. Only placed units have it, but 539 placed units do not |
+| `0x200` | Casts a dynamic shadow † |
+
+The importer uses only `0x100`: a placed unit gets the level's lightmap when it is static.
 
 ### Node (recursive)
 
@@ -25,27 +41,26 @@ node       root node (recursive)
 | Name | lstr |
 | Local transform | f32[12]: a 4×3 Direct3D row-vector matrix with rows X axis, Y axis, Z axis, translation |
 | Bounds | f32[6] |
-| Kind | u32 (kept as `cs_kind`; values not interpreted) |
+| Node flags | u32: `0x01` visible, `0x02` uniform scale. Kept as `cs_node_flags` |
 | Mesh count | u32 |
 | Meshes | mesh record × count |
 | Child count | u32 (the parser rejects values over 10,000) |
 | Children | node × count |
 
-Nodes are numbered depth-first, starting at 0 for the root. The joint tables refer to nodes by
-this number.
+The game works out `0x02` again from the matrix when it loads a node. The importer uses neither
+flag: helpers are hidden by name.
 
 ### Mesh record
 
 | Field | Type | Notes |
 |---|---|---|
-| Shader | u32 | Kept as `cs_shader`. Observed values are ≤ 512 |
-| Colour | u32 | ARGB. Tints the material when it is not `0` or `0xFFFFFFFF` |
-| Vertex format | u8 | Not interpreted |
-| ? | u8 | |
-| ? | u8 | |
-| Anim rate | u32 | Not interpreted |
-| Texture mask | u8 | Bit `k` set = texture slot `k` is used |
-| Texture names | lstr per set bit | In slot order, 0–7 |
+| Render state | u32 | Kept as `cs_render_state`. See [Render states](#render-states) |
+| Diffuse | u32 | ARGB. Tints the material when it is not `0` or `0xFFFFFFFF` |
+| Material flags | u8 | `0x01` alpha, `0x02` alpha test, `0x04` Z write. Not used |
+| Colour ops | u8[3] | 0 modulate, 1 modulate 2×, 2 add, 3 blend by texture alpha. Not used |
+| Alpha ops | u8[3] | Same values. Always 0 on the disc. Not used |
+| Texture mask | u8 | Bit `k` set = texture slot `k` is used (0–4) |
+| Texture names | lstr per set bit | In slot order, 0–4 |
 | Vertex count `V` | u16 | |
 | Vertices | `V × 32` bytes | See below |
 | UV scale | f32[4] | One per UV set |
@@ -53,12 +68,12 @@ this number.
 | Tangent frames | u16 count (= `V`), then `V × 48` bytes | Skipped |
 | Index count `I` | u16 | A multiple of 3 |
 | Indices | u16[I] | Triangle list |
-| ? | u16 | |
-| Strip/remap count `n` | u16 | |
-| Strip/remap list | u16[n] | Skipped |
+| Sort vertex | u16 | The vertex whose position the game sorts the mesh by, or `0xFFFF` for none. The disc has only 0 and `0xFFFF`. Not used |
+| Strip index count `n` | u16 | |
+| Strip indices | u16[n] | The same triangles as one triangle strip, which is what the game draws. Skipped |
 | Has bounding tree | u8 | |
 | Bounding tree | u32 node count, then `count × 16` bytes | Skipped |
-| Skin weights (version 2 only) | u16 count, then `count × 28` bytes | See [Skinning](#skinning-version-2) |
+| Skin weights (type 2 only) | u16 count, then `count × 28` bytes | See [Skinning](#skinning-type-2) |
 
 #### Vertex (32 bytes)
 
@@ -79,9 +94,26 @@ this number.
 **UVs:** `uv = i16 × scale[set]`. A set is treated as present when any vertex has non-zero raw
 values in it, and it becomes the Blender UV map `UV<set>`. In levels, set 3 is the lightmap UV.
 
-## Skinning (version 2)
+#### Render states
 
-Each skinned mesh ends with per-vertex weights:
+The first field of a mesh picks one of the game's named render states. The names and numbers are in
+a table in `default.xbe`. These are the ones the models use:
+
+| Value | Name | Value | Name | Value | Name |
+|---|---|---|---|---|---|
+| 25 | Model | 37 | Model_Grime_LMap_Env | 60 | Model_Shoreline |
+| 26 | Model_Add | 40 | Model_Grime_LMap_Add | 63 | Model_Spotlight |
+| 29 | Model_Unlit | 41 | Model_Grime_Grime_LMap | 66 | Model_Damage_Env |
+| 30 | Model_Env | 42 | Model_Grime_Grime | 67 | Model_Damage_Bump_Env |
+| 31 | Model_EnvGlass | 43 | Model_Grime_Add | 70 | Model_Detail_Bump_Env |
+| 32 | Model_LMap | 49 | Model_Detail_Detail_LMap | 72 | Skin |
+| 33 | Model_LMap_Env | 51 | Model_Detail_Damage | 74 | Skin_Env |
+| 34 | Model_Grime | 55 | Model_CloudLayer | 75 | Skin_Tornado |
+| 35 | Model_Grime_LMap | 59 | Model_Skybox | | |
+
+## Skinning (type 2)
+
+Each mesh ends with per-vertex weights:
 
 ```
 u16 count
@@ -90,22 +122,29 @@ count x { f32 weight[3], f32 register[4] }
 
 The fourth weight is `1 − (w0 + w1 + w2)`. Each `register` value is a vertex-shader constant
 register. Every joint matrix takes three registers, starting at `c3`, so the value names joint
-slot `(register − 3) / 3` in that mesh's joint table.
+slot `(register − 3) / 3` in the joint table of the node that holds the mesh.
 
-After the root node comes a run of padding, then one joint table for each mesh in the file,
-taken in depth-first node order. The tables run exactly to the end of the file:
+After the root node come the joint tables: one for **every node**, in the order of the node tree
+(depth-first). The tables run exactly to the end of the file:
 
 ```
 u32 count
-count x { u32 node index (depth-first), f32[16] inverse bind matrix }
+count x { u32 joint, f32[16] bind matrix }
 ```
 
-The padding length is not stored. The parser searches 4-byte-aligned positions, up to 64 KiB
-past the node tree, for the first position from which a chain of tables (each count ≤ 256)
-ends exactly at EOF.
+- Nodes without a mesh have an empty table, which is just a zero count. Most tables are empty.
+- All the meshes of a node share its table.
+- **Joints are numbered depth-first from the node called `Skeleton`**, which is joint 0, and not
+  from the root. The name is matched without regard to case.
+- The matrix takes a vertex from the space of the mesh's node to that of the joint, in the bind
+  pose: `v' = Σ weight · v · bind · joint` (row vectors).
+- A mesh whose node has an empty table is rigid and moves with its node (the tornado's effect
+  cards).
 
 The importer builds an armature with one bone per node, posed at the node tree's own transforms,
-and makes one vertex group per joint. It does not use the inverse bind matrices.
+and makes one vertex group per joint. It does not need the bind matrices: in all 14 skinned models
+the bind pose is the pose of the node tree. `tests/skin_test.py` checks the result against the
+formula above.
 
 ## Coordinate conversion
 
@@ -123,7 +162,8 @@ The stored per-vertex normals are applied as custom split normals.
 
 ## Materials (inferred)
 
-The file stores only texture names and a shader id. The importer infers each slot's role:
+The file stores a render state, blend flags and texture names. The importer does not reproduce the
+render states. It infers each slot's role from the texture names:
 
 - **Base colour**: the lowest slot whose name has no `~` suffix. If every name has one, slot
   0 is used. For multiplayer team skins, a `_noteam` base is swapped for its `_Team1` / `_Team2`
@@ -133,7 +173,7 @@ The file stores only texture names and a shader id. The importer infers each slo
   multiplied in at 2×.
 - **Every other slot** (damage overlays, `~a` masks, detail maps): an image node that is
   added but not connected, on `UV<slot>` when that set exists.
-- **Transparency**: only DXT1's 1-bit alpha and the uncompressed formats (14, 15, 16, 20) count
+- **Transparency**: only DXT1's 1-bit alpha and the uncompressed formats (14, 15, 16) count
   as cut-out alpha, and only when more than 0.5% of texels are below 64. DXT3/5 alpha is
   treated as a blend weight or mask and is ignored.
 

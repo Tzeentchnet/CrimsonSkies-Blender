@@ -1,6 +1,6 @@
 # Limitations
 
-This page lists what the importer (version 1.2.0) does not do, does only approximately, or
+This page lists what the importer (version 1.2.1) does not do, does only approximately, or
 decides by heuristic. The README has a short summary. This page gives the detail and points to
 the code responsible, so that each item can be checked or picked up as work.
 
@@ -177,7 +177,7 @@ were tuned against the shipped data, but they are not definitive:
 
 ### Materials
 
-The model format stores a shader id and texture names but no material description, so every
+Each mesh names one of the game's render states, which the importer does not reproduce, so every
 Xbox material is an approximation:
 
 - The base texture is the lowest slot without a `~` suffix. `~n` and `~b` are treated as normal
@@ -187,8 +187,9 @@ Xbox material is an approximation:
 - Only DXT1's 1-bit alpha and the uncompressed formats count as cut-out transparency. DXT3/5
   alpha is ignored, because on the disc it carries blend weights (for example, the detail mix
   in `sh_valcano`). Real alpha-blended effects therefore come in opaque.
-- The shader id, the vertex format byte and the per-mesh *anim rate* are not interpreted. The
-  shader id is kept as `cs_shader`.
+- The render state, the material flags (alpha, alpha test, Z write) and the colour and alpha ops
+  are read but not used. The render state is kept as `cs_render_state`; its names are listed in
+  [xbox-model.md](formats/xbox-model.md#render-states).
 - Every material has backface culling on (single-sided). None has specular, environment-map or
   water shading. The Principled BSDF uses a fixed roughness of 0.8.
 - The mesh colour's alpha byte is ignored.
@@ -196,22 +197,18 @@ Xbox material is an approximation:
 ### Textures
 
 - Only the top mip is decoded.
-- An unknown format code is guessed from its size per texel. A wrong guess shows up as garbled
-  colours, not an error.
-- Format 6 (`~a` masks) keeps only its high byte, as greyscale. The low byte is discarded.
+- Formats that are not on the disc (linear P8, depth, render target and linear bump maps) are
+  rejected, and the texture is treated as missing.
 - P8 lightmap palettes lose their alpha.
-- Format 14 is decoded as R5G6B5. The module docstring calls it A4R4G4B4, so if any format-14
-  texture needs alpha, it won't get it.
 
 ### Models and skinning
 
-- Tangent frames, the strip/remap list and the per-mesh bounding tree are skipped. Blender
+- Tangent frames, the triangle strip, the sort vertex and the per-mesh bounding tree are skipped. Blender
   computes its own tangents for normal maps.
-- **Skinned models** (version 2: the parachutes) are bound in the pose of their node tree. The
-  stored inverse bind matrices are read but not used, so a model whose bind pose differs from
-  its node pose would deform wrongly. None has been seen on the disc.
-- The joint tables follow a run of padding of unknown length. They are found by searching up to
-  64 KiB past the node tree, and a model whose padding is longer than that would fail to load.
+- **Skinned models** (characters, parachutes, the whale, the chicken, the menu flag, a hangar and
+  the boss tornado) are bound in the pose of their node tree. The stored bind matrices are read
+  but not used. The two poses agree in all 14 skinned models on the disc.
+- The node flags (visible, uniform scale) are not used. Helpers are hidden by name.
 - Bone keys on skinned models use Blender's default Bézier interpolation. Object keys use
   linear interpolation. The source keys are dense, so the difference is small.
 - **No LODs.** The Xbox game ships none, so *Import LODs* has no effect.
@@ -261,7 +258,10 @@ Xbox material is an approximation:
 
 **Verified against the full disc or install:**
 
-- Every Xbox model (6,734), animation (674) and texture (17,158) parses to its exact end.
+- Every Xbox model (6,734), animation (674) and texture (17,160) parses to its exact end.
+- The Xbox model and texture layouts, the joint numbering, the render-state names and the texture
+  format codes agree with the loading code in the game's `default.xbe`.
+- Skinned models deform as the game's formula says, with every bone posed (`tests/skin_test.py`).
 - Every Xbox level's world section gives its declared mesh count, except `mp_CH1` (268/269).
 - The PC readers are ports of CSVM's readers, and they check region boundaries and the script
   pool's end against the file.
@@ -269,7 +269,7 @@ Xbox material is an approximation:
 **Inferred, and may be wrong in places:**
 
 - Xbox material semantics: slot roles, alpha handling, lightmap strength.
-- Xbox texture format 14, and the fallback guess for unknown format codes.
+- The names of some Xbox model and texture flags, marked in the format pages.
 - Every name-based rule: damage states, helpers, hidden parts, collision nodes, browser
   categories.
 - Which units or models an animation belongs to, on both platforms.

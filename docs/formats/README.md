@@ -8,7 +8,8 @@ and the scene builders that consume them ([`pc_import.py`](../../crimson_skies_i
 Where the importer skips a block without decoding it, the page says so. Those bytes are not
 explained here. For the PC game, the CSVM project's format notes (`CrimsonSkies-csvm/docs/formats`)
 go further than this importer needs. The Xbox layouts were reverse-engineered for this project,
-and these pages and the module docstrings are their only write-up.
+and these pages and the module docstrings are their only write-up. **meowsandstuff** reviewed the
+Xbox model and texture pages and supplied corrections, flag names and format names.
 
 ## Crimson Skies (PC, 2000)
 
