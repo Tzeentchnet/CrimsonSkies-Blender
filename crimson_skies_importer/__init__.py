@@ -20,7 +20,7 @@ from bpy_extras.io_utils import ImportHelper
 bl_info = {
     "name": "Crimson Skies Importer",
     "author": "CrimsonSkies-Blender",
-    "version": (1, 2, 0),
+    "version": (1, 2, 1),
     "blender": (4, 4, 0),
     "location": "File > Import > Crimson Skies; View3D > Sidebar > Crimson Skies",
     "description": "Import models, materials, animations and levels from Crimson Skies PC and Xbox",
