@@ -25,14 +25,19 @@ Their layout is the same as type 0.
 
 | Model flag | Meaning |
 |---|---|
-| `0x002` | Unknown. Set on 2,283 models, including every deformable one |
-| `0x004` | Unknown. Set on every deformable model and on no other |
+| `0x001` | Visible †. Set on no model on the disc |
+| `0x002` | Bounding box dirty †. Set on 2,283 models, including every deformable one |
+| `0x004` | Trace boxes only †. Set on every deformable model and on no other |
 | `0x008` | Casts lightmap shadows † |
 | `0x010` | Receives lightmap shadows † |
 | `0x100` | Static †. Only placed units have it, but 539 placed units do not |
 | `0x200` | Casts a dynamic shadow † |
 
-The importer uses only `0x100`: a placed unit gets the level's lightmap when it is static.
+The importer uses none of them. In particular:
+
+- `0x001` must not be used to hide models, because the flag is clear on all of them.
+- `0x100` does not tell which units are lightmapped. Hangars, towers and cave pieces without it have
+  their own part of the lightmap atlas too. The mesh's [render state](#render-states) tells.
 
 ### Node (recursive)
 
@@ -55,9 +60,9 @@ flag: helpers are hidden by name.
 | Field | Type | Notes |
 |---|---|---|
 | Render state | u32 | Kept as `cs_render_state`. See [Render states](#render-states) |
-| Diffuse | u32 | ARGB. Tints the material when it is not `0` or `0xFFFFFFFF` |
-| Material flags | u8 | `0x01` alpha, `0x02` alpha test, `0x04` Z write. Not used |
-| Colour ops | u8[3] | 0 modulate, 1 modulate 2×, 2 add, 3 blend by texture alpha. Not used |
+| Diffuse | u32 | ARGB. Tints the material when it is not `0` or `0xFFFFFFFF`. Its alpha counts on [blended](#materials) meshes |
+| Material flags | u8 | `0x01` alpha, `0x02` alpha test, `0x04` Z write. See [Materials](#materials) |
+| Colour ops | u8[3] | 0 modulate, 1 modulate 2×, 2 add, 3 blend by texture alpha. See [Texture layers](#texture-layers) |
 | Alpha ops | u8[3] | Same values. Always 0 on the disc. Not used |
 | Texture mask | u8 | Bit `k` set = texture slot `k` is used (0–4) |
 | Texture names | lstr per set bit | In slot order, 0–4 |
@@ -65,7 +70,7 @@ flag: helpers are hidden by name.
 | Vertices | `V × 32` bytes | See below |
 | UV scale | f32[4] | One per UV set |
 | Has tangent frames | u8 | |
-| Tangent frames | u16 count (= `V`), then `V × 48` bytes | Skipped |
+| Tangent frames | u16 count (= `V`), then `V × 48` bytes | See [Tangent frames](#tangent-frames-48-bytes) |
 | Index count `I` | u16 | A multiple of 3 |
 | Indices | u16[I] | Triangle list |
 | Sort vertex | u16 | The vertex whose position the game sorts the mesh by, or `0xFFFF` for none. The disc has only 0 and `0xFFFF`. Not used |
@@ -92,7 +97,23 @@ flag: helpers are hidden by name.
 | 22–31 | Z | signed 10-bit ÷ 511 |
 
 **UVs:** `uv = i16 × scale[set]`. A set is treated as present when any vertex has non-zero raw
-values in it, and it becomes the Blender UV map `UV<set>`. In levels, set 3 is the lightmap UV.
+values in it, and it becomes the Blender UV map `UV<set>`. A set that one of the mesh's textures
+uses is imported even when it is all zeros: the game then draws the texture's corner texel. In
+levels, set 3 is the lightmap UV.
+
+#### Tangent frames (48 bytes)
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | f32[3] | Direction in which the texture's `u` grows |
+| 12 | f32[3] | Direction in which `v` grows, which is **down** the image |
+| 24 | f32[3] | Normal. Up to about 9° from the vertex normal |
+| 36 | f32[3] | 0 |
+
+The second vector follows `v` on 98.9% of 18,682 aircraft triangles. So the green channel of the
+game's normal maps points down the image, and Blender, where it points up, needs it inverted. The
+parser reads the frames, but the importer does not use them: Blender computes its own tangents.
+`tests/scene_test.py` (`xbox_normals`) compares the result with these frames.
 
 #### Render states
 
@@ -109,7 +130,36 @@ a table in `default.xbe`. These are the ones the models use:
 | 32 | Model_LMap | 49 | Model_Detail_Detail_LMap | 72 | Skin |
 | 33 | Model_LMap_Env | 51 | Model_Detail_Damage | 74 | Skin_Env |
 | 34 | Model_Grime | 55 | Model_CloudLayer | 75 | Skin_Tornado |
-| 35 | Model_Grime_LMap | 59 | Model_Skybox | | |
+| 35 | Model_Grime_LMap | 59 | Model_Skybox | 77 | Water (level water chunks only) |
+
+#### Texture layers
+
+What each state draws is defined on the disc, in `data.zip/ca/res/shaders.db` and in the compiled
+shaders of `shaders.zip`. Texture slot `k` is mapped with UV set `k`, and the lightmap with set 3.
+`op[n]` is the mesh's colour op `n`: `op[0]` applies to slot 1 and `op[1]` to slot 2.
+
+| State | Colour | Light |
+|---|---|---|
+| 32 LMap | slot 0 × diffuse | lightmap × 2 |
+| 34 Grime | slot 0 `op[0]` slot 1 | dynamic |
+| 35 Grime_LMap | slot 0 `op[0]` slot 1 | lightmap × 2 |
+| 37 Grime_LMap_Env | as 35, plus the environment map | lightmap × 2 |
+| 40 Grime_LMap_Add | slot 0 `op[0]` slot 1, then + slot 2 after the light (lit windows) | lightmap × 2 |
+| 41 Grime_Grime_LMap | slot 0 `op[0]` slot 1 `op[1]` slot 2 | lightmap × 2 |
+| 42 Grime_Grime | as 41 | dynamic |
+| 43 Grime_Add | slot 0 × slot 1, then + slot 2 after the light | dynamic |
+| 49 Detail_Detail_LMap | `d = lerp(slot 2, slot 1, slot 0 alpha)`, then `lerp(slot 0, d, slot 1 alpha)`. Both detail maps use set 1 | lightmap × 2 |
+| 51 Detail_Damage | `lerp(slot 0, slot 1, slot 1 alpha)`: the insignia of a zeppelin | dynamic |
+| 60 Shoreline | slot 0 × slot 1, opacity = slot 0 alpha × slot 1 alpha × 2 | dynamic |
+| 63 Spotlight | added to the picture | none |
+| 66, 67 Damage_* | the game picks the damage textures at run time | dynamic |
+| 70 Detail_Bump_Env | slot 0 is a normal map, slot 1 the base, slot 2 a detail map blended by its alpha | dynamic |
+
+- **The arithmetic is done on the stored (display) values**, not on linear light, and each step is
+  clamped to 1. Doing it in linear light makes the 2× steps far too dark.
+- **Lightmapped states get no other light.** The sun and the ambient light do not reach them.
+- On the state 49 meshes, slot 1 is a [`~da` map](xbox-texture.md#detail-maps-d-da), whose alpha makes
+  the detail fade out with distance.
 
 ## Skinning (type 2)
 
@@ -160,22 +210,35 @@ by swapping Y and Z everywhere:
 
 The stored per-vertex normals are applied as custom split normals.
 
-## Materials (inferred)
+## Materials
 
-The file stores a render state, blend flags and texture names. The importer does not reproduce the
-render states. It infers each slot's role from the texture names:
+The importer rebuilds the [texture layers](#texture-layers) from nodes, in display values, with the
+shared `CS …` node groups. What the render state does not say is inferred from the texture names:
 
-- **Base colour**: the lowest slot whose name has no `~` suffix. If every name has one, slot
-  0 is used. For multiplayer team skins, a `_noteam` base is swapped for its `_Team1` / `_Team2`
-  variant when that variant exists.
-- **Normal map**: the first `~n` or `~b` texture, wired into a Normal Map node.
-- **Lightmap** (level units and world chunks): the level's `$lmap.tga` atlas on `UV3`,
-  multiplied in at 2×.
-- **Every other slot** (damage overlays, `~a` masks, detail maps): an image node that is
+- **Base colour**: slot 0, or slot 1 in state 70. If that slot holds a `~n`, `~b` or `~a` map, the lowest
+  slot that doesn't. For multiplayer team skins, a `_noteam` base is swapped for its `_Team1` /
+  `_Team2` variant when that variant exists.
+- **Normal map**: the first `~n` or `~b` texture, with green inverted, wired into a Normal Map node.
+- **Lightmap** (level units and world chunks in a lightmapped state): the level's `$lmap.tga` atlas on
+  `UV3`, at 2×. These materials are emission, so they look the same with or without lamps in the
+  scene. With the *Lightmaps* option off they are ordinary lit materials.
+- **Scatter props** are emission too, multiplied by the [light stored with each
+  prop](xbox-package.md). That they get no other light is inferred.
+- **Shorelines** (state 60) are emission when the level has a lightmap, to match the sand and water
+  around them. The game lights them with its sun.
+- **Every other slot** (damage textures, environment maps, [`~a` attribute
+  maps](xbox-texture.md#attribute-maps-a), which the game never draws): an image node that is
   added but not connected, on `UV<slot>` when that set exists.
-- **Transparency**: only DXT1's 1-bit alpha and the uncompressed formats (14, 15, 16) count
-  as cut-out alpha, and only when more than 0.5% of texels are below 64. DXT3/5 alpha is
-  treated as a blend weight or mask and is ignored.
+- **Additive**: render state 26 (`Model_Add`): neon signs, glows, the moon. Emission plus a
+  transparent shader, without the lightmap. Kept as `cs_blend = "ADD"` on the material.
+- **Blended**: the alpha flag without alpha test or Z write: canopy glass, propeller discs,
+  shorelines, smoke. Opacity is the base texture's alpha × the diffuse alpha. Kept as
+  `cs_blend = "BLEND"`.
+- **Everything else** is opaque or cut out: only DXT1's 1-bit alpha and the uncompressed formats
+  (14, 15, 16) count, and only when more than 0.5% of texels are below 64. DXT3/5 alpha on a mesh
+  that writes Z is a detail mix or a gloss mask (a constant 210 on the aircraft skins) and does not
+  make it transparent. Such images are set to *Channel Packed* alpha. With *Straight* alpha, Blender
+  returns black wherever the alpha is 0.
 
 ## Names the importer interprets
 

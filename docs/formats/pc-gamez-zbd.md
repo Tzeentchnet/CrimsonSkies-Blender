@@ -124,6 +124,20 @@ that names a free slot is an error.
 | 92 | i32 | Material-reference count `R` |
 | 100 | i32 | Absolute offset of this model's data |
 
+The game turns a facade's local +Z to the eye: `SphericalY` any way with its top up, `CylindricalY`
+only about the vertical. The importer does this with a Track To or Locked Track constraint. A card
+that isn't built around its node's origin is moved into a child object, `<node>_card`, so that it
+turns about its own centre. `CylindricalX` cards (muzzle flashes) are left as they are, and
+`CylindricalZ` is not used. The facade mode means nothing on models of another type.
+
+### The sky
+
+Each chapter has one `horizon` node under the world, with a `zone<n>` child per weather zone that
+holds its domes, sun and moon. The game keeps the node centred on the camera and draws the zone the
+camera is in. The domes are built about the node's origin, which is a corner of the map, and most
+are too small to hold the level. The importer centres the node on the scene's camera and scales it
+up until they do (`PcScene.anchor_sky`).
+
 ### Model data
 
 | Block | Size | Content |
@@ -158,7 +172,7 @@ ignores the other points.
 |---|---|---|
 | 0 | u32 | Flags: bits 0–9 corner count `C`; `0x0400` show back face (double-sided); `0x0800` no clutter; `0x2000` the corners form a triangle strip |
 | 4 | i32 | Draw priority |
-| 12 | u32 | Non-zero = per-corner normal indices follow |
+| 12 | u32 | Non-zero = per-corner normal indices follow. Polygons without them are flat shaded |
 | 16 | i32 | Pass count `K` (number of materials layered on this polygon) |
 | 24 | u32 | Non-zero = per-pass UVs follow |
 | 36 | u32 | Zone set: when the low byte is non-zero, bits 8–15 are a signed zone number |

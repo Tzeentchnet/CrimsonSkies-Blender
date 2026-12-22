@@ -31,7 +31,7 @@ The second `u32` tells the two kinds apart:
 | Level | `u32 ?`, `u32 150`, `u32 count`, `u32 world mesh count` | 16 bytes |
 
 `world mesh count` is the number of terrain and water chunks in the world section. The importer
-uses it to check its chunk search.
+checks the chunks it reads against it.
 
 ### Entry
 
@@ -47,7 +47,7 @@ uses it to check its chunk search.
 |---|---|---|---|
 | 1 | Compiled `.x` model | Yes | [xbox-model.md](xbox-model.md) |
 | 2 | Texture (`.tga` / `.dds` names) | Yes | [xbox-texture.md](xbox-texture.md) |
-| 3 | Cube or volume map (`.dds`) | No | — |
+| 3 | Cube map (`.dds`) | For water | [xbox-texture.md](xbox-texture.md#cube-maps-entry-type-3) |
 | 4 | `.anm` animation | Yes | [xbox-anm.md](xbox-anm.md) |
 | 5 | `.cin` cinematic | No | — |
 | 6 | Sound | No | — |
@@ -61,15 +61,16 @@ stricter: the first entry must have a type of 1–7 and a name length under 256.
 
 - A model's name is its file name, such as `parachute.x`.
 - A **placed unit** in a level is `model.x|UnitName`. The part after the `|` is the instance
-  name. In these entries the root node's matrix is the unit's world placement. Most of them have
-  the static model flag (`0x100`), which is what the importer goes by to apply the lightmap.
+  name. In these entries the root node's matrix is the unit's world placement. Whether a mesh gets the
+  lightmap depends on its [render state](xbox-model.md#texture-layers).
 - Texture names carry suffixes that the importer uses to decide what each slot does:
 
 | Suffix | Meaning (inferred) |
 |---|---|
 | none | Base colour |
-| `~n`, `~b` | Normal map |
-| `~a` | Mask (not transparency) |
+| `~n`, `~b` | Normal map, with green pointing down the image |
+| `~d`, `~da` | Detail map. See [xbox-texture.md](xbox-texture.md#detail-maps-d-da) |
+| `~a` | Attribute map: the surface's materials, for collision and impacts. Not drawn. See [xbox-texture.md](xbox-texture.md#attribute-maps-a) |
 | `$lmap.tga` | The level's lightmap atlas |
 | `_noteam` / `_Team1` / `_Team2` | Multiplayer skin variants |
 
@@ -78,38 +79,116 @@ package that has a name wins.
 
 ## World section (levels only)
 
-The world section is everything after the last entry. Only part of it is decoded:
+Parser: [`formats/xbox_world.py`](../../crimson_skies_importer/formats/xbox_world.py).
+
+The world section is everything after the last entry. It reads front to back, to the last byte of
+the file, on all 26 levels of the disc:
 
 ```
 u32                  prop count
-prop count x lstr    prop (scatter model) names
-...                  scatter placement grids         (not decoded)
-...                  paths                           (not decoded)
-chunks               terrain and water chunks
+prop count x lstr    prop (scatter model) names, without ".x"
+u32                  cell count
+cells                scatter props
+paths                block header, u32 path count, paths
+chunks               terrain, then water, each water chunk followed by its water record
 ```
 
-The prop names are stored on the level collection as `cs_scatter_props`. The importer does not
-read their placements.
+A **block header** starts the path section and is part of every cell and chunk:
 
-### Finding the terrain and water chunks
+| Field | Type |
+|---|---|
+| 100 | u32 |
+| Bounds | f32[6]: minimum, maximum |
+| ? | u32 (1), u8[5] |
 
-Each chunk is a small wrapper, which is not decoded, around one ordinary **mesh record** (the
-same record as in models, without skin weights; see
-[xbox-model.md](xbox-model.md#mesh-record)). The vertices are in world space.
+### Scatter props
 
-Because the wrappers are undecoded, the importer finds the meshes by searching for them:
+Trees, cacti, rocks, crates, street furniture. 14 levels have them, 11,363 in all. They are grouped
+in cells of up to 1024 × 1024 units:
 
-1. Search the world section for a texture-name anchor: a `u32` length between 5 and 128,
-   followed by printable text ending in `.tga` or `.dds` and a NUL.
-2. Back up 16 bytes from the anchor, which is where a mesh record whose first texture name sits
-   there would begin. Try to parse a full mesh record at that point. The candidate must have a
-   render state ≤ 512, a texture mask of 1–`0x1F`, every texture name ending in `.tga` or
-   `.dds`, and a vertex, index and bounding-tree layout that parses.
-3. Take the chunk's name from the last `lstr`-shaped short string in the 160 bytes before the
-   record, and continue searching after the record's end.
+| Field | Type | Notes |
+|---|---|---|
+| Block header | | |
+| ? | u32 | 1 |
+| Name | lstr | Always `default1.x` |
+| ? | u32[5], f32 | 0, 1, 1, 100, 0 and 5.0 |
+| Prop count `n` | u32 | |
+| Props | `n × 8` bytes | See below |
+| Origin | f32[3] | The middle of the cell |
 
-On `SH_Tutorial` this finds exactly the 590 chunks the header declares, and no false positives.
-Every level matches its declared count except `mp_CH1`, where 268 of 269 are found.
+| Offset | Type | Prop field |
+|---|---|---|
+| 0 | i16[3] | Offset from the cell's origin, in tenths of a unit |
+| 6 | u8 | Index into the prop names |
+| 7 | u8 | Light: 255 = 1.0 |
+
+- **There is no rotation.** Where the level needs a prop turned, the package has a turned copy of the
+  model: `SH_PalmTree_Md_C`, `_C_90`, `_C_180`, `_C_270`.
+- **Light** is the terrain's lightmap at that spot, doubled: over nine levels its median ratio to the
+  lightmap's luminance is 1.8 to 2.1, with a correlation of 0.75 to 0.98. The importer stores it as
+  the object's colour, converted from the display value to linear, and the prop materials multiply it
+  in. The props get no other light.
+
+### Paths
+
+Routes for traffic, zeppelins and scripted aircraft. They are read but not imported.
+
+| Field | Type | Notes |
+|---|---|---|
+| Name | lstr | `path_betty_intercept`, `Amb_Air_Sm_01` |
+| Kind? | u32 | 0, 1 or 2 |
+| Closed | u8 | 1 = a loop |
+| ? | u8[2] | |
+| Points | u32 count, then f32[3] each | |
+| Per segment? | u32 count, then f32 each | One per point on a loop, two fewer on an open path |
+| End points | f32[3], f32[3] | |
+| ? | u8 | |
+
+### Terrain and water chunks
+
+| Field | Type | Notes |
+|---|---|---|
+| Name | lstr | `Terrain` or `Water` |
+| ? | u32, u8 | 1, 0 |
+| Block header | | |
+| Mesh | [mesh record](xbox-model.md#mesh-record) | No skin weights. Vertices in world space |
+
+One terrain chunk of `mp_CH1` has no texture at all.
+
+### Water
+
+Every water chunk is followed by a **water record**. The record has no block header 5 bytes after its
+name, which is how the parser tells it from a chunk:
+
+| Field | Type | Notes |
+|---|---|---|
+| Environment map | lstr | `sh_Redsky_morning.dds` |
+| ? | u8[6] | 0 |
+| Frame time? | f32 | 1/30 or 1/45 |
+| ? | u8 | |
+| Frames | u32 count, then lstr each | `Water!1.dds` to `Water!12.dds`, normal maps of the waves |
+| Minimum reflection | f32 | 0.02 to 1 |
+| Maximum reflection | f32 | 0.6 to 1 |
+| Specular colour | f32[4] | R, G, B, A. Always 0.25, 0.25, 0.25, 1 |
+
+The environment map is a [cube map](xbox-texture.md#cube-maps-entry-type-3) in the same package. A
+level can have two: in `SH_Scouting`, `SH_Seaplane` and `SH_Seacave` the water of the interior reflects a
+different one from the sea.
+
+The mesh's own texture slot 0 names the first frame, but it is **not a colour**. Water has no colour
+texture. It is drawn with render state 77 (`Water`), whose shader (`shaders.zip/ca/res/shaders/water.pso`)
+and constants (set in `default.xbe`) work out to:
+
+```
+N       = the frame's normal, in the mesh's tangent frame (green points down the image)
+E       = direction to the eye
+env     = environment cube map in the direction of E mirrored in N
+colour  = env.rgb + specular.rgb * env.a
+opacity = minimum + (maximum - minimum) * (1 - N.E)^4 + env.a
+```
+
+The importer builds the same thing from nodes. `tests/scene_test.py xbox_water` renders it and compares
+it with this formula, computed from the file.
 
 ## Sources
 

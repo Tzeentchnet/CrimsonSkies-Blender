@@ -13,7 +13,7 @@ No game data is included. You need your own copies of the games.
 |---|---|
 | ![PC aircraft with its livery painted at import](docs/images/pc_import.png) | ![PC chapter world: terrain, river, airfield, hangars, zeppelin and clouds](docs/images/pc_levelimport.png) |
 | **Xbox aircraft** | **Xbox level** |
-| ![Xbox aircraft model with its textures](docs/images/xbox_import.png) | ![Xbox level: lightmapped terrain and placed canyon units](docs/images/xbox_levelimport.png) |
+| ![Xbox aircraft model with its textures](docs/images/xbox_import.png) | ![Xbox level: a canyon with its baked light and layered grass, sand and rock textures](docs/images/xbox_levelimport.png) |
 
 ## Install
 
@@ -130,9 +130,13 @@ How the data maps into Blender:
   sampled at the scene frame rate, on the node it drives: the C1 train, the fuel trucks, the
   pilot-eject rig, and so on. Cutscene camera scripts become animated Blender cameras. When a
   node has more than one script, the first is the active action and the rest are muted NLA tracks.
+- Billboards (clouds, trees, flames, lamp glows) turn to the scene's active camera, or to the front
+  view while there is none, through a `CS Billboard` constraint.
+- The sky of a level (the `horizon` node) stays centred on the active camera, as in the game, through
+  a `CS Sky` constraint. It is scaled up so that the clouds never reach it.
 - Fog volumes and Danger Zone paths come in as wireframe helpers that are hidden in renders.
 - The game is Y-up; the import root is turned 90° about X, so the scene stands up in Blender
-  while every node keeps its original local transform.
+  while every node but the sky keeps its original local transform.
 
 ## Xbox (High Road to Revenge)
 
@@ -154,21 +158,29 @@ The **Import** mode can force *Level World*, *Models*, or *Models + Animations*.
 What is imported:
 
 - **Models**: the full node tree, with packed normals, up to four UV sets (`UV0` to `UV3`) and
-  materials. The base texture drives the colour, and `~n` maps are wired in as normal maps. The
-  other slots (damage overlays, `~a` masks, detail maps) are added as image nodes, unconnected,
-  on their own UV maps.
+  materials. Grime, detail, insignia and glow textures are layered over the base as the game's shaders
+  do it, and `~n` maps are wired in as normal maps. The other slots (damage textures, `~a` attribute
+  maps) are added as image nodes, unconnected, on their own UV maps.
 - **Skinned models** (characters, parachutes and a few others): an armature built over the node
   tree, with vertex groups from the per-node joint tables.
 - **Animations** (`.anm`): keyed onto objects, or onto pose bones for skinned models, at 30 fps.
-- **Levels**: each placed unit (`model.x|UnitName`) carries its own placement. The
-  terrain and water chunks come from the world section. Lightmaps are multiplied in at 2x on `UV3`.
+- **Levels**: each placed unit (`model.x|UnitName`) carries its own placement. The terrain and
+  water chunks and the scatter props (palm trees, cacti, rocks, crates) come from the world
+  section. The props go into a `<level>_props` collection and share their meshes.
+  Terrain and buildings show the game's baked lightmaps, so they need no lamps. Aircraft and other
+  units that the game lights dynamically do. Set the view transform to *Standard* to match the game's
+  colours.
   A level package carries every animation its mission may play, so each one is keyed only onto
   the units it was made for: the ones holding most of its distinctive node names (Maya default
   names such as `pCube1` don't count). A `Model_Root` track is a world placement and goes to the
   unit placed where it starts (Final_Boss's `Beacon_Falling` and `Talon_Falling`). Units the
   game places by script (boss segments, explosion effects) sit at the origin.
-- **Textures**: DXT1/3/5, swizzled 32-bit, R5G6B5 and A4R4G4B4, linear R5G6B5 masks, signed bump
-  maps, and the P8 lightmap atlases.
+- **Textures**: DXT1/3/5, swizzled 32-bit, R5G6B5 and A4R4G4B4, linear R5G6B5 attribute maps,
+  signed bump maps, and the P8 lightmap atlases.
+- **Water**: the game's water shader, rebuilt from nodes. The level's environment cube map is
+  reflected in the waves' normal map, more opaque towards the horizon.
+- **Transparency**: glass, propeller discs, shorelines and smoke are alpha blended, and neon signs
+  and glows are additive, going by each mesh's material flags and render state.
 
 ## Formats
 
@@ -180,14 +192,15 @@ The PC readers are ports of the CSVM project's C# readers. Its format documentat
 The Xbox recomp publishes no asset formats, so the Xbox layouts here were reverse-engineered from
 the disc and checked against all of it, and the model and texture layouts also against the loading
 code in the game's `default.xbe`. Every one of the 6,734 models, 674 animations and
-17,160 textures parses to its exact end, and every level's world section yields its declared
-mesh count except `mp_CH1` (see Limitations). The layouts are written up in the docstrings of
-`formats/xbox_package.py`, `xbox_model.py`, `xbox_anim.py` and `xbox_texture.py`. In brief:
+17,160 textures parses to its exact end, and so does every level's world section, with the mesh
+count its header declares. The layouts are written up in the docstrings of
+`formats/xbox_package.py`, `xbox_world.py`, `xbox_model.py`, `xbox_anim.py` and `xbox_texture.py`.
+In brief:
 
 - **Package `.bin`**: a header, either `{?, count}` for aircraft or `{?, 150, count, world mesh
   count}` for levels. Then `count` entries of `{u32 type, u32 name length, name, u32 size, data}`.
   Types: 1 model, 2 texture, 3 cube map, 4 `.anm`, 5 `.cin`, 6 sound, 7 light. Levels then
-  have a world section.
+  have a world section: scatter props, paths, terrain and water.
 - **Model**: `{type, bounds, flags}`, then a recursive node tree. Each node is
   `{name, 4x3 matrix, bounds, flags, meshes, children}`. Each mesh has a render state, an ARGB
   colour, material flags, colour and alpha ops, a texture-slot mask with one name per set bit,
@@ -202,23 +215,19 @@ mesh count except `mp_CH1` (see Limitations). The layouts are written up in the 
 
 A fuller list, with the reasons and the code responsible, is in [docs/limitations.md](docs/limitations.md).
 
-- Xbox: the world section's **scatter props** (palm trees, rocks, crates) are listed in each
-  level collection's `cs_scatter_props` property but are not placed; their compressed placement
-  grids are not decoded. `.cin` cinematics, cube maps and sounds are not imported. One chunk of
-  `mp_CH1` is not found (268 of 269).
-- Xbox materials follow inferred shader semantics: slot 0 is the base, `~n` is a normal map,
-  `~a` is a mask, not transparency, and only DXT1's 1-bit alpha is used as cut-out. They are
-  approximations of the game's shaders.
+- Xbox: `.cin` cinematics, sounds and the world section's paths are not imported. Cube maps are used
+  for water only, and water doesn't move.
+- Xbox materials reproduce the game's texture layers, lightmaps and water, but not its reflections on
+  metal and glass, nor its damage textures. A level's own sun and ambient light are not imported.
 - PC: only the compiled SI-script animations are imported. Reader-driven motion (propeller spins,
-  `OBJECT_MOTION_FROM_TO` cars, hangar doors) is not. Facade billboards keep their authored
-  orientation; their mode is stored in the mesh's `cs_facade_mode` property. Overlay material
-  passes are kept only as a second UV map called `Overlay`.
+  `OBJECT_MOTION_FROM_TO` cars, hangar doors) is not. Billboards face the scene camera, not
+  the viewport. Overlay material passes are kept only as a second UV map called `Overlay`.
 
 ## Credits
 
 - **meowsandstuff**: feedback on the Xbox format pages and information about the original formats,
   covering the model types, material layout, model, node and texture flags, sort vertex and strip
-  indices, per-node joint tables, and texture format list.
+  indices, per-node joint tables, texture format list, and what the `~a` attribute maps are for.
 - The **CSVM** project: the PC format documentation and the C# readers that the PC side is ported
   from.
 
@@ -229,6 +238,9 @@ example `blender -b --factory-startup --python tests/blender_test.py -- pc_level
 `tests/operator_test.py` runs every import operator end to end.
 `tests/skin_test.py` poses every skinned Xbox model at random and compares it with the game's own
 skinning formula.
+`tests/scene_test.py` checks the Xbox world sections, scatter props, texture layers, lightmaps, normal
+maps, transparency and water and the PC billboards and normals against the game files. Its cases are independent, so they can run at the
+same time. `CS_TEST_OUT` sets its output folder.
 `tests/browser_test.py` drives the sidebar browser headless: scan, search, every LOD, collision
 and damage setting, the livery panel following the imported aircraft, and settings and cache
 surviving a reset. Set `BLENDER_USER_CONFIG` to a test folder first, so its settings and cache

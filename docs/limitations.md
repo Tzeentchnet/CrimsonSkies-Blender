@@ -1,6 +1,6 @@
 # Limitations
 
-This page lists what the importer (version 1.2.1) does not do, does only approximately, or
+This page lists what the importer (version 1.3.0) does not do, does only approximately, or
 decides by heuristic. The README has a short summary. This page gives the detail and points to
 the code responsible, so that each item can be checked or picked up as work.
 
@@ -32,19 +32,33 @@ The file layouts behind these items are in [formats/](formats/README.md).
 
 ### Geometry
 
-- **Morph targets are skipped.** Morph data in the model records is stepped over and not
-  turned into shape keys (`pc_gamez._read_model`).
-- **Facade billboards don't face the camera.** Facade models (`CylindricalY`, `SphericalY`,
-  …) are imported in their authored orientation. The mode is stored as `cs_facade_mode` on the
-  mesh, but no Track To constraint or driver is added.
-- **Points models** (model type 2) are imported as ordinary meshes.
+- **Billboards face the scene camera, not the viewport.** Facade models (clouds, trees, flames,
+  lamp glows) turn to the scene's active camera through a constraint, `CS Billboard`. While the
+  scene has no camera they face the front view. The add-on re-points them when another camera
+  becomes active; a file opened without the add-on keeps following the camera it was saved with.
+  Mute or delete the constraint to get the authored orientation back.
+- **The sky follows the scene camera, not the viewport.** The level's `horizon` node is centred on the
+  active camera by a constraint, `CS Sky`, and scaled up (1.1 to 3.9 times, by chapter) so that nothing
+  in the level reaches it. While the scene has no camera it stays at the world's origin. From a camera
+  far outside the level or high above it, the sky can still cut into the level. The camera's clip
+  end has to reach the sky, up to about 51,000 units in C5.
+- **All the skies of a chapter show at once.** The game draws the one for the camera's weather zone.
+  Here the nearest one covers the others: hide the `zone1`, `zone2` or `zone3` objects under
+  `horizon` to choose.
+- **Upright billboards turn about their own Y axis,** so the few that hang from a tilted parent (two
+  hoses in C1) lean with it.
+- **`CylindricalX` billboards don't turn.** These are the five muzzle flash cards of each chapter.
+  They are built across the axis the other cards face along, so the rule for them is not certain.
+  The mode of every facade is kept as `cs_facade_mode` on the mesh.
 - **Bad polygons are dropped.** A polygon with fewer than three distinct vertices, or with a
-  vertex index out of range, is left out without a warning.
+  vertex index out of range, is left out without a warning. The game files have two, both in C4.
+- **Data the shipped files don't use is not handled.** Morph vectors are stepped over, "points"
+  models (type 2) would import as ordinary meshes, and only the first point of a mesh light is
+  read. No archive of the game has a morph vector, a points model or a light with a second point.
 - **Polygon attributes are read but unused.** Draw priority, the *no clutter* flag and polygon
   zones don't affect the import.
-- **Custom normals need full data.** A mesh gets custom split normals only when every corner of
-  every polygon has a valid normal index. Otherwise the whole mesh falls back to smooth
-  shading.
+- **Meshes without any normals are smooth shaded.** In a mesh that has some, the polygons without
+  them are flat shaded, as in CSVM.
 
 ### Materials and textures
 
@@ -74,8 +88,7 @@ The file layouts behind these items are in [formats/](formats/README.md).
 - **Light nodes are empties.** The 260-byte light node data is not decoded, so these nodes
   become sphere-display empties, not Blender lights.
 - **Mesh lights are simplified.** The point lights built into a mesh (runway lights, beacons)
-  each become one Blender point light at the light's *first* point. Their energy is a fixed
-  50 W. Blink period, fade distance and fade slope are not applied (the blink period is kept as
+  each become one Blender point light. Their energy is a fixed 50 W. Blink period, fade distance and fade slope are not applied (the blink period is kept as
   `cs_blink_period`).
 - **LOD switching is not reproduced.** Lower LODs go to a hidden `<model> LODs` collection. The
   switch distance is stored as `cs_lod_range`, but nothing switches between levels by distance.
@@ -150,61 +163,78 @@ were tuned against the shipped data, but they are not definitive:
 
 | Entry type | Content | Status |
 |---|---|---|
-| 3 | Cube and volume maps | Not imported (no sky or reflection maps) |
+| 3 | Cube maps | Used for water reflections only |
 | 5 | `.cin` cinematics | Not imported |
 | 6 | Sounds | Not imported |
 | 7 | Light / device states | Not imported |
 
 ### Levels and the world section
 
-- **Scatter props are not placed.** Palm trees, rocks, crates and similar props are listed by
-  name in the level collection's `cs_scatter_props` property. Their placement grids are
-  compressed and not decoded, so none of them appear.
-- **Paths in the world section** are not decoded.
-- **The terrain and water chunks are found by searching,** not by decoding their wrappers (see
-  [xbox-package.md](formats/xbox-package.md#finding-the-terrain-and-water-chunks)). All levels
-  give the declared chunk count except **`mp_CH1`, which is missing one chunk** (268 of 269).
-  Chunk names are recovered heuristically, and a chunk whose name can't be found is called
-  `chunk`.
+- **Scatter props are lit by their object colour.** The file stores one brightness per prop (palm
+  trees, rocks, crates…), taken from the lightmap under it. The importer puts it in the object's
+  colour, which the prop materials multiply in. Changing that colour changes the prop's
+  brightness.
+- **Paths in the world section are read but not imported** (as curves, for example).
+- **Water doesn't move.** Only the first of its twelve wave frames is imported.
+- **Water reflects the level's environment map only**, as in the game: not the scene's objects, lights
+  or world. The map is fixed in world space, so it doesn't turn with a rotated level.
+- **Water is a plain colour in Solid view**, the mean colour of the sky it reflects. Use Material
+  Preview or Rendered.
 - **Script-placed units sit at the origin.** Units that the game positions from mission scripts
   (boss segments, explosion effects) are imported at the world origin.
 - **Level animations are matched to units heuristically** (see
   [xbox-anm.md](formats/xbox-anm.md#which-objects-an-animation-drives)). A unit can miss an
   animation it should have, or pick up one meant for a similar model. A level package holds
   every animation its mission may play, so many are not keyed at all.
-- **Lightmaps** are multiplied in at a fixed 2× on `UV3`. That is the usual Xbox lightmap
-  convention, not a value read from the data.
+- **Lightmapped surfaces, scatter props and shorelines do not react to lamps.** They show the level's
+  baked light, as emission. Turn *Lightmaps* off to light a level yourself.
+- **The level's own sun and ambient light are not imported.** They are in the scene databases
+  (`data.zip/ca/res/*.sdb`). Units that the game lights with them (aircraft, zeppelins, vehicles) need
+  lamps in Blender.
+- **Shorelines are drawn at full brightness.** The game lights them with its sun.
+- **Colours match the game with the *Standard* view transform.** Blender's default, AgX, shows them
+  paler.
 
 ### Materials
 
-Each mesh names one of the game's render states, which the importer does not reproduce, so every
-Xbox material is an approximation:
+Each mesh names one of the game's render states. The importer reproduces how these
+[layer their textures](formats/xbox-model.md#texture-layers) (grime, detail maps, lightmap, lit windows,
+insignia), and the water. The rest is approximate:
 
-- The base texture is the lowest slot without a `~` suffix. `~n` and `~b` are treated as normal
-  maps. Every other slot (damage overlays, `~a` masks, detail maps) is added as an unconnected
-  image node.
-- `~a` maps are treated as masks, not as transparency.
-- Only DXT1's 1-bit alpha and the uncompressed formats count as cut-out transparency. DXT3/5
-  alpha is ignored, because on the disc it carries blend weights (for example, the detail mix
-  in `sh_valcano`). Real alpha-blended effects therefore come in opaque.
-- The render state, the material flags (alpha, alpha test, Z write) and the colour and alpha ops
-  are read but not used. The render state is kept as `cs_render_state`; its names are listed in
+- **No environment maps**, apart from water. Polished metal and glass (the `*_Env` states) lack their
+  reflections.
+- **Damage textures are not connected.** The game chooses them at run time. They are added as
+  unconnected image nodes, and so is every other slot that a state does not use.
+- **Detail fades with distance as at 1,080 lines and a 50° field of view.** To match another
+  picture, change the value `CS Detail Pixels` in the node group `CS Detail Fade`.
+- `~a` maps are [attribute maps](formats/xbox-texture.md#attribute-maps-a) for the game's collision
+  and impact system. They play no part in the look of a surface.
+- Transparency comes from the material flags. A mesh with alpha but neither alpha test nor Z write
+  is alpha blended (glass, propeller discs, shorelines, smoke), and the `Model_Add` state is
+  additive (neon signs, glows). On every other mesh only DXT1's 1-bit alpha and the uncompressed
+  formats count, as cut-outs: DXT3/5 alpha there carries a detail mix or a gloss mask (for example
+  in `sh_valcano` and the aircraft skins).
+- Two kinds of effect still come in opaque: light cones (`Model_Spotlight`), and the few blended
+  textures on meshes that do write Z (`Expedition_Trans` on an ambient zeppelin).
+- Meshes whose colour has zero alpha (the boxes in `Fireballs.x`) are invisible.
+- The render state is kept as `cs_render_state`; its names are listed in
   [xbox-model.md](formats/xbox-model.md#render-states).
-- Every material has backface culling on (single-sided). None has specular, environment-map or
-  water shading. The Principled BSDF uses a fixed roughness of 0.8.
-- The mesh colour's alpha byte is ignored.
+- Every material has backface culling on (single-sided). Apart from water, none has specular or
+  environment-map shading. The Principled BSDF uses a fixed roughness of 0.8.
+- The mesh colour's alpha byte is used only on blended meshes.
 
 ### Textures
 
-- Only the top mip is decoded.
+- Only the top mip is decoded. The fade that `~da` detail maps keep in their mips is rebuilt from the
+  distance to the camera.
 - Formats that are not on the disc (linear P8, depth, render target and linear bump maps) are
   rejected, and the texture is treated as missing.
 - P8 lightmap palettes lose their alpha.
 
 ### Models and skinning
 
-- Tangent frames, the triangle strip, the sort vertex and the per-mesh bounding tree are skipped. Blender
-  computes its own tangents for normal maps.
+- The triangle strip, the sort vertex and the per-mesh bounding tree are skipped. The tangent frames are
+  read but not used: Blender computes its own tangents for normal maps.
 - **Skinned models** (characters, parachutes, the whale, the chicken, the menu flag, a hangar and
   the boss tornado) are bound in the pose of their node tree. The stored bind matrices are read
   but not used. The two poses agree in all 14 skinned models on the disc.
@@ -262,13 +292,27 @@ Xbox material is an approximation:
 - The Xbox model and texture layouts, the joint numbering, the render-state names and the texture
   format codes agree with the loading code in the game's `default.xbe`.
 - Skinned models deform as the game's formula says, with every bone posed (`tests/skin_test.py`).
-- Every Xbox level's world section gives its declared mesh count, except `mp_CH1` (268/269).
+- Every Xbox level's world section reads to the end of the file and gives its declared mesh count
+  (26 levels), and its 11,363 scatter props name models that are in the package
+  (`tests/scene_test.py`).
+- Xbox texture layers and lightmaps render as the game's shader definitions compute them, for render
+  states 32, 34, 35, 37 (without its reflection), 40, 41, 42, 43, 49, 51 and 70, in six levels
+  (`tests/scene_test.py`).
+- The green channel of Xbox normal maps points down: with it inverted, the shaded normals are a median
+  of 0.4° from those the game's tangent frames give, and 25.3° without (`tests/scene_test.py`).
+- Xbox water renders as the game's water shader computes it from the file, in two levels and four
+  directions each (`tests/scene_test.py`).
+- PC billboards face the active camera, and stored PC normals survive the import, both compared
+  with the game files (`tests/scene_test.py`).
+- In C1 and C4, nothing in the level reaches the sky from six cameras, corners of the map included
+  (`tests/scene_test.py`).
 - The PC readers are ports of CSVM's readers, and they check region boundaries and the script
   pool's end against the file.
 
 **Inferred, and may be wrong in places:**
 
-- Xbox material semantics: slot roles, alpha handling, lightmap strength.
+- Xbox materials: which flags mean blending, and that scatter props get only their stored light.
+- The brightness and opacity of shorelines, which no test compares with the game's formula.
 - The names of some Xbox model and texture flags, marked in the format pages.
 - Every name-based rule: damage states, helpers, hidden parts, collision nodes, browser
   categories.
